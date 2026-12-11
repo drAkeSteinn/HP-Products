@@ -1,0 +1,867 @@
+     1→     1→'use client';
+     2→     2→
+     3→     3→import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+     4→     4→import { Button } from '@/components/ui/button';
+     5→     5→import {
+     6→     6→  Select,
+     7→     7→  SelectContent,
+     8→     8→  SelectItem,
+     9→     9→  SelectTrigger,
+    10→    10→  SelectValue,
+    11→    11→} from '@/components/ui/select';
+    12→    12→import {
+    13→    13→  AlertDialog,
+    14→    14→  AlertDialogAction,
+    15→    15→  AlertDialogCancel,
+    16→    16→  AlertDialogContent,
+    17→    17→  AlertDialogDescription,
+    18→    18→  AlertDialogFooter,
+    19→    19→  AlertDialogHeader,
+    20→    20→  AlertDialogTitle,
+    21→    21→  AlertDialogTrigger,
+    22→    22→} from '@/components/ui/alert-dialog';
+    23→    23→import { Badge } from '@/components/ui/badge';
+    24→    24→import { Separator } from '@/components/ui/separator';
+    25→    25→import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+    26→    26→import { useToast } from '@/hooks/use-toast';
+    27→    27→import { ProductFieldsForm } from '@/components/product-fields-form';
+    28→    28→import { IdentificationFields } from '@/components/identification-fields';
+    29→    29→import { SpecsMatcher, type SpecFieldRef } from '@/components/specs-matcher';
+    30→    30→import { PdfViewer, type PdfHighlight } from '@/components/pdf-viewer';
+    31→    31→import { getDefaultProductData, getFieldLabel } from '@/lib/fields';
+    32→    32→import { MATCHABLE_FIELDS } from '@/lib/spec-match';
+    33→    33→import { fieldColor } from '@/lib/field-colors';
+    34→    34→import { apiFetch } from '@/lib/api';
+    35→    35→import { cn } from '@/lib/utils';
+    36→    36→import {
+    37→    37→  RefreshCw,
+    38→    38→  FileText,
+    39→    39→  Sparkles,
+    40→    40→  Save,
+    41→    41→  CloudUpload,
+    42→    42→  Loader2,
+    43→    43→  FileUp,
+    44→    44→  ScrollText,
+    45→    45→  Trash2,
+    46→    46→  FolderOpen,
+    47→    47→  ClipboardList,
+    48→    48→  ListChecks,
+    49→    49→  Wand2,
+    50→    50→  CircleAlert,
+    51→    51→  FileCheck2,
+    52→    52→} from 'lucide-react';
+    53→    53→
+    54→    54→interface DatasheetItem {
+    55→    55→  id: string;
+    56→    56→  filename: string;
+    57→    57→  originalName: string;
+    58→    58→  size: number;
+    59→    59→  createdAt: string;
+    60→    60→  product: { id: string; sku: string | null; name: string | null } | null;
+    61→    61→}
+    62→    62→
+    63→    63→interface ExtMeta {
+    64→    64→  page: number;
+    65→    65→  quote: string;
+    66→    66→}
+    67→    67→
+    68→    68→const XPORT = '';
+    69→    69→
+    70→    70→export function DatasheetsTab() {
+    71→    71→  const { toast } = useToast();
+    72→    72→  const fileInputRef = useRef<HTMLInputElement>(null);
+    73→    73→
+    74→    74→  // Datasheet list + selection
+    75→    75→  const [datasheets, setDatasheets] = useState<DatasheetItem[]>([]);
+    76→    76→  const [folder, setFolder] = useState('');
+    77→    77→  const [selectedId, setSelectedId] = useState<string>('');
+    78→    78→  const [listLoading, setListLoading] = useState(true);
+    79→    79→
+    80→    80→  // Form data (temporal until saved)
+    81→    81→  const [formData, setFormData] = useState<Record<string, string>>(getDefaultProductData());
+    82→    82→  const [filledIds, setFilledIds] = useState<Set<string>>(new Set());
+    83→    83→  const [hasChanges, setHasChanges] = useState(false);
+    84→    84→  const [savedProductId, setSavedProductId] = useState<string | null>(null);
+    85→    85→  const [isPublished, setIsPublished] = useState(false);
+    86→    86→
+    87→    87→  // Extraction metadata (page/quote per field) → PDF highlights
+    88→    88→  const [extractMeta, setExtractMeta] = useState<Record<string, ExtMeta>>({});
+    89→    89→
+    90→    90→  // Spec standardization: seed values + run key for the matcher panel
+    91→    91→  const [matchSeed, setMatchSeed] = useState<Record<string, string>>({});
+    92→    92→  const [matchSeedKey, setMatchSeedKey] = useState(0);
+    93→    93→
+    94→    94→  // Loading states
+    95→    95→  const [isUploading, setIsUploading] = useState(false);
+    96→    96→  const [isResyncing, setIsResyncing] = useState(false);
+    97→    97→  const [isExtracting, setIsExtracting] = useState(false);
+    98→    98→  const [isSaving, setIsSaving] = useState(false);
+    99→    99→  const [isPublishing, setIsPublishing] = useState(false);
+   100→   100→
+   101→   101→  const selected = datasheets.find((d) => d.id === selectedId) || null;
+   102→   102→
+   103→   103→  const loadDatasheets = useCallback(async () => {
+   104→   104→    setListLoading(true);
+   105→   105→    try {
+   106→   106→      const data = await apiFetch<{ success: boolean; datasheets: DatasheetItem[]; folder?: string }>(
+   107→   107→        `/api/datasheets${XPORT}`
+   108→   108→      );
+   109→   109→      if (data.success) {
+   110→   110→        setDatasheets(data.datasheets || []);
+   111→   111→        setFolder(data.folder || '');
+   112→   112→      }
+   113→   113→    } catch (err) {
+   114→   114→      console.error('Error loading datasheets:', err);
+   115→   115→    } finally {
+   116→   116→      setListLoading(false);
+   117→   117→    }
+   118→   118→  }, []);
+   119→   119→
+   120→   120→  /** Raw values of the 5 standardizable fields, used as matcher seed. */
+   121→   121→  const buildSeed = (data: Record<string, string>): Record<string, string> =>
+   122→   122→    Object.fromEntries(MATCHABLE_FIELDS.map((f) => [f, data[f] || '']));
+   123→   123→
+   124→   124→  useEffect(() => {
+   125→   125→    loadDatasheets();
+   126→   126→  }, [loadDatasheets]);
+   127→   127→
+   128→   128→  // When selection changes, load linked product data (if any)
+   129→   129→  useEffect(() => {
+   130→   130→    setExtractMeta({});
+   131→   131→    setMatchSeed({});
+   132→   132→    setMatchSeedKey(0);
+   133→   133→    if (!selectedId) {
+   134→   134→      setFormData(getDefaultProductData());
+   135→   135→      setFilledIds(new Set());
+   136→   136→      setSavedProductId(null);
+   137→   137→      setIsPublished(false);
+   138→   138→      setHasChanges(false);
+   139→   139→      return;
+   140→   140→    }
+   141→   141→    const ds = datasheets.find((d) => d.id === selectedId);
+   142→   142→    if (ds?.product) {
+   143→   143→      loadLinkedProduct(ds.product.id);
+   144→   144→    } else {
+   145→   145→      setFormData(getDefaultProductData());
+   146→   146→      setFilledIds(new Set());
+   147→   147→      setSavedProductId(null);
+   148→   148→      setIsPublished(false);
+   149→   149→      setHasChanges(false);
+   150→   150→    }
+   151→   151→  }, [selectedId]);
+   152→   152→
+   153→   153→  const loadLinkedProduct = async (productId: string) => {
+   154→   154→    try {
+   155→   155→      const data = await apiFetch<{ success: boolean; product?: { id: string; data: string; published: boolean } }>(
+   156→   156→        `/api/products/${productId}${XPORT}`
+   157→   157→      );
+   158→   158→      if (data.success && data.product) {
+   159→   159→        const productData = JSON.parse(data.product.data || '{}');
+   160→   160→        setFormData(productData);
+   161→   161→        setSavedProductId(data.product.id);
+   162→   162→        setIsPublished(data.product.published);
+   163→   163→        setFilledIds(new Set());
+   164→   164→        setHasChanges(false);
+   165→   165→        // Offer standardization for the values already stored
+   166→   166→        setMatchSeed(buildSeed(productData));
+   167→   167→        setMatchSeedKey((k) => k + 1);
+   168→   168→      }
+   169→   169→    } catch (err) {
+   170→   170→      console.error('Error loading linked product:', err);
+   171→   171→    }
+   172→   172→  };
+   173→   173→
+   174→   174→  const handleUpload = async (file: File) => {
+   175→   175→    if (!file) return;
+   176→   176→    setIsUploading(true);
+   177→   177→    try {
+   178→   178→      const fd = new FormData();
+   179→   179→      fd.append('file', file);
+   180→   180→      const data = await apiFetch<{ success: boolean; datasheet: DatasheetItem }>(
+   181→   181→        `/api/datasheets${XPORT}`,
+   182→   182→        { method: 'POST', body: fd }
+   183→   183→      );
+   184→   184→      if (!data.success) throw new Error('Error al subir');
+   185→   185→      toast({
+   186→   186→        title: 'Ficha técnica subida',
+   187→   187→        description: `${file.name} — guardada en la carpeta datasheets`,
+   188→   188→      });
+   189→   189→      await loadDatasheets();
+   190→   190→      setSelectedId(data.datasheet.id);
+   191→   191→    } catch (err) {
+   192→   192→      toast({
+   193→   193→        title: 'Error al subir archivo',
+   194→   194→        description: err instanceof Error ? err.message : 'Error desconocido',
+   195→   195→        variant: 'destructive',
+   196→   196→      });
+   197→   197→    } finally {
+   198→   198→      setIsUploading(false);
+   199→   199→      if (fileInputRef.current) fileInputRef.current.value = '';
+   200→   200→    }
+   201→   201→  };
+   202→   202→
+   203→   203→  const handleResync = async () => {
+   204→   204→    setIsResyncing(true);
+   205→   205→    try {
+   206→   206→      const data = await apiFetch<{ success: boolean; message: string }>(
+   207→   207→        `/api/datasheets/resync${XPORT}`,
+   208→   208→        { method: 'POST' }
+   209→   209→      );
+   210→   210→      if (!data.success) throw new Error('Error al sincronizar');
+   211→   211→      toast({
+   212→   212→        title: 'Carpeta sincronizada',
+   213→   213→        description: data.message,
+   214→   214→      });
+   215→   215→      await loadDatasheets();
+   216→   216→    } catch (err) {
+   217→   217→      toast({
+   218→   218→        title: 'Error al sincronizar carpeta',
+   219→   219→        description: err instanceof Error ? err.message : 'Error desconocido',
+   220→   220→        variant: 'destructive',
+   221→   221→      });
+   222→   222→    } finally {
+   223→   223→      setIsResyncing(false);
+   224→   224→    }
+   225→   225→  };
+   226→   226→
+   227→   227→  const handleDelete = async (id: string) => {
+   228→   228→    try {
+   229→   229→      const data = await apiFetch<{ success: boolean; message: string }>(
+   230→   230→        `/api/datasheets/${id}${XPORT}`,
+   231→   231→        { method: 'DELETE' }
+   232→   232→      );
+   233→   233→      if (!data.success) throw new Error('Error al eliminar');
+   234→   234→      toast({ title: 'Ficha técnica eliminada', description: data.message });
+   235→   235→      if (selectedId === id) setSelectedId('');
+   236→   236→      await loadDatasheets();
+   237→   237→    } catch (err) {
+   238→   238→      toast({
+   239→   239→        title: 'Error al eliminar',
+   240→   240→        description: err instanceof Error ? err.message : 'Error desconocido',
+   241→   241→        variant: 'destructive',
+   242→   242→      });
+   243→   243→    }
+   244→   244→  };
+   245→   245→
+   246→   246→  // PDF highlights built from extraction metadata (page + quote per field)
+   247→   247→  const highlights: PdfHighlight[] = useMemo(() => {
+   248→   248→    const out: PdfHighlight[] = [];
+   249→   249→    for (const [fieldId, m] of Object.entries(extractMeta)) {
+   250→   250→      const text = m.quote?.trim() || formData[fieldId]?.trim();
+   251→   251→      if (!text) continue;
+   252→   252→      out.push({
+   253→   253→        fieldId,
+   254→   254→        label: getFieldLabel(fieldId),
+   255→   255→        text,
+   256→   256→        value: formData[fieldId]?.trim() || undefined,
+   257→   257→        color: fieldColor(fieldId),
+   258→   258→        page: m.page && m.page > 0 ? m.page : undefined,
+   259→   259→      });
+   260→   260→    }
+   261→   261→    return out;
+   262→   262→  }, [extractMeta, formData]);
+   263→   263→
+   264→   264→  const handleExtract = async () => {
+   265→   265→    if (!selectedId) return;
+   266→   266→    setIsExtracting(true);
+   267→   267→    try {
+   268→   268→      const data = await apiFetch<{
+   269→   269→        success: boolean;
+   270→   270→        data: Record<string, string>;
+   271→   271→        meta?: Record<string, ExtMeta>;
+   272→   272→        model?: string;
+   273→   273→        error?: string;
+   274→   274→      }>(`/api/datasheets/${selectedId}/extract${XPORT}`, { method: 'POST' });
+   275→   275→      if (!data.success) throw new Error(data.error || 'Error en la extracción');
+   276→   276→
+   277→   277→      // Merge extracted values into current form; track which fields were filled
+   278→   278→      const extracted = data.data as Record<string, string>;
+   279→   279→      const newFilled = new Set<string>();
+   280→   280→      setFormData((prev) => {
+   281→   281→        const next = { ...prev };
+   282→   282→        for (const [key, value] of Object.entries(extracted)) {
+   283→   283→          if (value && String(value).trim()) {
+   284→   284→            next[key] = String(value);
+   285→   285→            newFilled.add(key);
+   286→   286→          }
+   287→   287→        }
+   288→   288→        return next;
+   289→   289→      });
+   290→   290→      setFilledIds(newFilled);
+   291→   291→      setHasChanges(true);
+   292→   292→      setExtractMeta(data.meta || {});
+   293→   293→
+   294→   294→      // Hand the extracted values to the matcher panel — it searches the
+   295→   295→      // global specs DB and auto-completes the standardized composed values.
+   296→   296→      setMatchSeed(buildSeed(extracted));
+   297→   297→      setMatchSeedKey((k) => k + 1);
+   298→   298→
+   299→   299→      toast({
+   300→   300→        title: 'Datos extraídos',
+   301→   301→        description: `${newFilled.size} campos llenados con ${data.model || 'el modelo'}`,
+   302→   302→      });
+   303→   303→    } catch (err) {
+   304→   304→      toast({
+   305→   305→        title: 'Error al extraer datos',
+   306→   306→        description: err instanceof Error ? err.message : 'Error desconocido',
+   307→   307→        variant: 'destructive',
+   308→   308→      });
+   309→   309→    } finally {
+   310→   310→      setIsExtracting(false);
+   311→   311→    }
+   312→   312→  };
+   313→   313→
+   314→   314→  /** The matcher found/selected a global DB row → write the composed value. */
+   315→   315→  const handleSpecApply = useCallback(
+   316→   316→    (fieldId: string, composed: string, ref: SpecFieldRef | null) => {
+   317→   317→      setFormData((prev) => {
+   318→   318→        let refs: Record<string, unknown> = {};
+   319→   319→        try {
+   320→   320→          refs = prev._specsRef ? JSON.parse(prev._specsRef) : {};
+   321→   321→        } catch {
+   322→   322→          refs = {};
+   323→   323→        }
+   324→   324→        if (ref) refs[fieldId] = ref;
+   325→   325→        else delete refs[fieldId];
+   326→   326→        return { ...prev, [fieldId]: composed, _specsRef: JSON.stringify(refs) };
+   327→   327→      });
+   328→   328→      setHasChanges(true);
+   329→   329→    },
+   330→   330→    []
+   331→   331→  );
+   332→   332→
+   333→   333→  const handleFieldChange = (id: string, value: string) => {
+   334→   334→    setFormData((prev) => ({ ...prev, [id]: value }));
+   335→   335→    setHasChanges(true);
+   336→   336→  };
+   337→   337→
+   338→   338→  /**
+   339→   339→   * Persist the form into the local DB (create or update). Returns the saved
+   340→   340→   * product id, or null when validation/save failed (toast already shown).
+   341→   341→   */
+   342→   342→  const persistProduct = async (): Promise<string | null> => {
+   343→   343→    const sku = formData.sku?.trim();
+   344→   344→    const nombre = formData.nombre?.trim();
+   345→   345→    if (!sku && !nombre) {
+   346→   346→      toast({
+   347→   347→        title: 'Datos insuficientes',
+   348→   348→        description: 'Se requiere al menos SKU o Nombre del producto para guardar',
+   349→   349→        variant: 'destructive',
+   350→   350→      });
+   351→   351→      return null;
+   352→   352→    }
+   353→   353→
+   354→   354→    setIsSaving(true);
+   355→   355→    try {
+   356→   356→      const payload = {
+   357→   357→        sku,
+   358→   358→        name: nombre,
+   359→   359→        data: formData,
+   360→   360→        datasheetId: selectedId || undefined,
+   361→   361→        rowId: undefined, // Row ID is filled by an external system
+   362→   362→      };
+   363→   363→
+   364→   364→      let data;
+   365→   365→      if (savedProductId) {
+   366→   366→        data = await apiFetch(`/api/products/${savedProductId}${XPORT}`, {
+   367→   367→          method: 'PUT',
+   368→   368→          headers: { 'Content-Type': 'application/json' },
+   369→   369→          body: JSON.stringify(payload),
+   370→   370→        });
+   371→   371→      } else {
+   372→   372→        data = await apiFetch(`/api/products${XPORT}`, {
+   373→   373→          method: 'POST',
+   374→   374→          headers: { 'Content-Type': 'application/json' },
+   375→   375→          body: JSON.stringify(payload),
+   376→   376→        });
+   377→   377→      }
+   378→   378→      if (!data.success) throw new Error(data.error || 'Error al guardar');
+   379→   379→
+   380→   380→      setSavedProductId(data.product.id);
+   381→   381→      setHasChanges(false);
+   382→   382→      await loadDatasheets();
+   383→   383→      return data.product.id as string;
+   384→   384→    } catch (err) {
+   385→   385→      toast({
+   386→   386→        title: 'Error al guardar',
+   387→   387→        description: err instanceof Error ? err.message : 'Error desconocido',
+   388→   388→        variant: 'destructive',
+   389→   389→      });
+   390→   390→      return null;
+   391→   391→    } finally {
+   392→   392→      setIsSaving(false);
+   393→   393→    }
+   394→   394→  };
+   395→   395→
+   396→   396→  /** 1) Save the equipo locally, so afterwards it can be synchronized. */
+   397→   397→  const handleSave = async () => {
+   398→   398→    const isNew = !savedProductId;
+   399→   399→    const id = await persistProduct();
+   400→   400→    if (id) {
+   401→   401→      toast({
+   402→   402→        title: isNew ? 'Equipo guardado' : 'Cambios guardados',
+   403→   403→        description: 'El equipo quedó guardado en la base de datos local. Ya puedes sincronizarlo con la BD global.',
+   404→   404→      });
+   405→   405→    }
+   406→   406→  };
+   407→   407→
+   408→   408→  /**
+   409→   409→   * 2) Synchronize with the global DB. Rules:
+   410→   410→   *  - The equipo MUST be saved locally first (never auto-save here): an
+   411→   411→   *    extracted-but-unsaved equipo cannot be synchronized.
+   412→   412→   *  - The server pulls the global DB (getdata), verifies there is no other
+   413→   413→   *    equipo with the same Modelo + No. de parte, and only then sends
+   414→   414→   *    addproduct. If it already exists, nothing is uploaded.
+   415→   415→   */
+   416→   416→  const handleSync = async () => {
+   417→   417→    if (!savedProductId) {
+   418→   418→      toast({
+   419→   419→        title: 'Guarda el equipo primero',
+   420→   420→        description:
+   421→   421→          'Un equipo con datos sin guardar no se puede sincronizar. Primero guárdalo en la BD local y después sincronízalo.',
+   422→   422→        variant: 'destructive',
+   423→   423→      });
+   424→   424→      return;
+   425→   425→    }
+   426→   426→    if (hasChanges) {
+   427→   427→      toast({
+   428→   428→        title: 'Hay cambios sin guardar',
+   429→   429→        description: 'Guarda los cambios en la BD local antes de sincronizar con la BD global.',
+   430→   430→        variant: 'destructive',
+   431→   431→      });
+   432→   432→      return;
+   433→   433→    }
+   434→   434→    setIsPublishing(true);
+   435→   435→    try {
+   436→   436→      const data = await apiFetch<{ success: boolean; message?: string; hint?: string; duplicate?: boolean }>(
+   437→   437→        `/api/products/${savedProductId}/publish${XPORT}`,
+   438→   438→        { method: 'POST' }
+   439→   439→      );
+   440→   440→      if (!data.success) {
+   441→   441→        toast({
+   442→   442→          title: data.duplicate ? 'El equipo ya existe en la BD global' : 'No se pudo sincronizar',
+   443→   443→          description: `${data.message || 'Error desconocido'}${data.hint ? ` — ${data.hint}` : ''}`,
+   444→   444→          variant: 'destructive',
+   445→   445→        });
+   446→   446→        return;
+   447→   447→      }
+   448→   448→      setIsPublished(true);
+   449→   449→      toast({
+   450→   450→        title: 'Equipo sincronizado con la BD global',
+   451→   451→        description: `${data.message}${data.hint ? ` — ${data.hint}` : ''}`,
+   452→   452→      });
+   453→   453→    } catch (err) {
+   454→   454→      toast({
+   455→   455→        title: 'Error al sincronizar',
+   456→   456→        description: err instanceof Error ? err.message : 'Error desconocido',
+   457→   457→        variant: 'destructive',
+   458→   458→      });
+   459→   459→    } finally {
+   460→   460→      setIsPublishing(false);
+   461→   461→    }
+   462→   462→  };
+   463→   463→
+   464→   464→  const formatSize = (bytes: number) => {
+   465→   465→    if (bytes < 1024) return `${bytes} B`;
+   466→   466→    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+   467→   467→    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+   468→   468→  };
+   469→   469→
+   470→   470→  const filledCount = filledIds.size;
+   471→   471→  const nonEmptyCount = Object.entries(formData).filter(
+   472→   472→    ([k, v]) => k !== '_specsRef' && k !== '_global' && k !== '_row' && v && String(v).trim()
+   473→   473→  ).length;
+   474→   474→  const standardizedCount = (() => {
+   475→   475→    try {
+   476→   476→      return Object.keys(JSON.parse(formData._specsRef || '{}')).length;
+   477→   477→    } catch {
+   478→   478→      return 0;
+   479→   479→    }
+   480→   480→  })();
+   481→   481→
+   482→   482→  return (
+   483→   483→    <div className="grid grid-cols-1 lg:grid-cols-[1fr_1.1fr] gap-6 items-start">
+   484→   484→      {/* ─── Left column: STEP 3 (extracción con IA) + visor del PDF ─── */}
+   485→   485→      <div className="space-y-4 min-w-0 lg:sticky lg:top-4">
+   486→   486→        {/* STEP 3 — extracción con IA (encima del visor) */}
+   487→   487→        <div className="rounded-lg border bg-muted/30 p-4 space-y-3">
+   488→   488→          <div className="flex items-center justify-between gap-3">
+   489→   489→            <div>
+   490→   490→              <h3 className="text-sm font-semibold flex items-center gap-2">
+   491→   491→                <Wand2 className="h-4 w-4 text-hp-blue" />
+   492→   492→                3 · Extracción con IA
+   493→   493→              </h3>
+   494→   494→              <p className="text-xs text-muted-foreground mt-0.5">
+   495→   495→                Lee la ficha técnica (paso 2) y llena los campos de la derecha automáticamente.
+   496→   496→                Sin ficha también puedes llenar todo manualmente.
+   497→   497→              </p>
+   498→   498→            </div>
+   499→   499→            <Tooltip>
+   500→   500→              <TooltipTrigger asChild>
+   501→   501→                <span className="inline-flex shrink-0">
+   502→   502→                  <Button
+   503→   503→                    onClick={handleExtract}
+   504→   504→                    disabled={!selectedId || isExtracting}
+   505→   505→                    className="gap-2 shrink-0 h-10"
+   506→   506→                  >
+   507→   507→                    {isExtracting ? (
+   508→   508→                      <Loader2 className="h-4 w-4 animate-spin" />
+   509→   509→                    ) : (
+   510→   510→                      <Sparkles className="h-4 w-4" />
+   511→   511→                    )}
+   512→   512→                    {isExtracting ? 'Extrayendo...' : 'Extraer datos'}
+   513→   513→                  </Button>
+   514→   514→                </span>
+   515→   515→              </TooltipTrigger>
+   516→   516→              <TooltipContent className="max-w-[260px] text-xs leading-relaxed">
+   517→   517→                {selectedId
+   518→   518→                  ? 'Lee la ficha técnica del paso 2 y llena los campos de la derecha con IA'
+   519→   519→                  : 'Selecciona o sube una ficha técnica en el paso 2 para poder extraer'}
+   520→   520→              </TooltipContent>
+   521→   521→            </Tooltip>
+   522→   522→          </div>
+   523→   523→          {filledCount > 0 && (
+   524→   524→            <p className="text-xs text-green-700 font-medium">
+   525→   525→              {filledCount} campos llenados por la IA
+   526→   526→              {standardizedCount > 0 && ` · ${standardizedCount} estandarizados con la BD global`}
+   527→   527→            </p>
+   528→   528→          )}
+   529→   529→          {highlights.length > 0 && (
+   530→   530→            <p className="text-xs text-muted-foreground">
+   531→   531→              Los valores encontrados se resaltan en el PDF con un color por campo.
+   532→   532→            </p>
+   533→   533→          )}
+   534→   534→        </div>
+   535→   535→
+   536→   536→        {/* PDF viewer */}
+   537→   537→        <div className="rounded-lg border bg-muted/20 overflow-hidden">
+   538→   538→          {selected ? (
+   539→   539→            <div className="flex flex-col">
+   540→   540→              <div className="flex items-center justify-between gap-2 px-3 py-2 border-b bg-muted/40">
+   541→   541→                <span className="text-sm font-medium truncate flex items-center gap-1.5">
+   542→   542→                  <FileText className="h-4 w-4 shrink-0" />
+   543→   543→                  {selected.originalName}
+   544→   544→                </span>
+   545→   545→                <Badge variant="outline" className="text-xs shrink-0">
+   546→   546→                  {formatSize(selected.size)}
+   547→   547→                </Badge>
+   548→   548→              </div>
+   549→   549→              <PdfViewer
+   550→   550→                key={selected.id}
+   551→   551→                src={`/api/datasheets/${selected.id}/file${XPORT}`}
+   552→   552→                highlights={highlights}
+   553→   553→              />
+   554→   554→            </div>
+   555→   555→          ) : (
+   556→   556→            <div className="h-[clamp(340px,calc(100vh-240px),560px)] flex flex-col items-center justify-center gap-3 text-muted-foreground">
+   557→   557→              <ScrollText className="h-12 w-12 opacity-40" />
+   558→   558→              <p className="text-sm">Selecciona o sube una ficha técnica para verla aquí</p>
+   559→   559→            </div>
+   560→   560→          )}
+   561→   561→        </div>
+   562→   562→      </div>
+   563→   563→
+   564→   564→      {/* ─── Right column: STEP 1 (identificación) + STEP 2 (ficha PDF) + campos ─── */}
+   565→   565→      <div className="space-y-4 min-w-0">
+   566→   566→        {/* STEP 1 — identification (catalog fields, alien to the extraction) */}
+   567→   567→        <div className="rounded-lg border">
+   568→   568→          <div className="flex items-center justify-between px-4 py-2.5 border-b bg-muted/40">
+   569→   569→            <span className="text-sm font-semibold flex items-center gap-2">
+   570→   570→              <ClipboardList className="h-4 w-4 text-hp-blue" />
+   571→   571→              1 · Identificación del equipo
+   572→   572→            </span>
+   573→   573→            <span className="text-xs text-muted-foreground hidden sm:block">
+   574→   574→              Marca · Categoría · Familia · Temporada · Gamer
+   575→   575→            </span>
+   576→   576→          </div>
+   577→   577→          <div className="p-4">
+   578→   578→            <p className="text-xs text-muted-foreground leading-relaxed mb-4">
+   579→   579→              Datos del catálogo de la BD global — se llenan primero y son ajenos a la extracción.
+   580→   580→              La familia se filtra según la marca y la categoría elegidas.
+   581→   581→            </p>
+   582→   582→            <IdentificationFields
+   583→   583→              data={formData}
+   584→   584→              onChange={handleFieldChange}
+   585→   585→              disabled={isExtracting}
+   586→   586→            />
+   587→   587→          </div>
+   588→   588→        </div>
+   589→   589→
+   590→   590→        {/* STEP 2 — ficha técnica (PDF): justo debajo de "Identificación del equipo" (Gamer) */}
+   591→   591→        <div className="rounded-lg border">
+   592→   592→          <div className="flex items-center justify-between px-4 py-2.5 border-b bg-muted/40">
+   593→   593→            <span className="text-sm font-semibold flex items-center gap-2">
+   594→   594→              <FileText className="h-4 w-4 text-hp-blue" />
+   595→   595→              2 · Ficha técnica (PDF)
+   596→   596→              <Badge variant="outline" className="text-xs font-normal text-muted-foreground">
+   597→   597→                opcional
+   598→   598→              </Badge>
+   599→   599→            </span>
+   600→   600→            <span className="text-xs text-muted-foreground hidden sm:block">
+   601→   601→              El paso 3 la usa, pero no es obligatoria
+   602→   602→            </span>
+   603→   603→          </div>
+   604→   604→          <div className="p-4 space-y-3">
+   605→   605→            <p className="text-xs text-muted-foreground leading-relaxed">
+   606→   606→              Sube o selecciona la ficha técnica del equipo. <strong>No es obligatoria</strong> — si
+   607→   607→              no tienes ficha, llena los datos manualmente en el paso 3.
+   608→   608→            </p>
+   609→   609→            {/* Datasheet dropdown */}
+   610→   610→            <Select value={selectedId} onValueChange={setSelectedId} disabled={isExtracting}>
+   611→   611→              <SelectTrigger className="w-full h-10">
+   612→   612→                <SelectValue placeholder={listLoading ? 'Cargando...' : 'Selecciona una ficha técnica'} />
+   613→   613→              </SelectTrigger>
+   614→   614→              <SelectContent>
+   615→   615→                {datasheets.length === 0 && (
+   616→   616→                  <div className="px-3 py-2 text-sm text-muted-foreground">
+   617→   617→                    No hay fichas técnicas todavía. Sube una ficha técnica (PDF).
+   618→   618→                  </div>
+   619→   619→                )}
+   620→   620→                {datasheets.map((ds) => (
+   621→   621→                  <SelectItem key={ds.id} value={ds.id}>
+   622→   622→                    <span className="flex items-center gap-2">
+   623→   623→                      <FileText className="h-3.5 w-3.5 shrink-0" />
+   624→   624→                      <span className="truncate max-w-[220px] sm:max-w-[320px]">{ds.originalName}</span>
+   625→   625→                    </span>
+   626→   626→                  </SelectItem>
+   627→   627→                ))}
+   628→   628→              </SelectContent>
+   629→   629→            </Select>
+   630→   630→
+   631→   631→            {/* This datasheet already has a saved equipo → its data was loaded */}
+   632→   632→            {selected?.product && (
+   633→   633→              <p className="text-xs text-green-700 flex items-start gap-1.5 px-0.5">
+   634→   634→                <FileCheck2 className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+   635→   635→                <span>
+   636→   636→                  Esta ficha ya tiene un equipo guardado en la BD local
+   637→   637→                  {selected.product.sku ? <> — <strong>{selected.product.sku}</strong></> : null}. Sus
+   638→   638→                  datos guardados se cargaron en el formulario.
+   639→   639→                </span>
+   640→   640→              </p>
+   641→   641→            )}
+   642→   642→
+   643→   643→            {/* Action buttons row */}
+   644→   644→            <div className="flex flex-wrap gap-2">
+   645→   645→              <input
+   646→   646→                ref={fileInputRef}
+   647→   647→                type="file"
+   648→   648→                accept="application/pdf,.pdf"
+   649→   649→                className="hidden"
+   650→   650→                onChange={(e) => e.target.files?.[0] && handleUpload(e.target.files[0])}
+   651→   651→              />
+   652→   652→              <Tooltip>
+   653→   653→                <TooltipTrigger asChild>
+   654→   654→                  <span className="inline-flex flex-1 basis-52 min-w-0">
+   655→   655→                    <Button
+   656→   656→                      variant="outline"
+   657→   657→                      onClick={() => fileInputRef.current?.click()}
+   658→   658→                      disabled={isUploading}
+   659→   659→                      className="gap-2 w-full h-10"
+   660→   660→                    >
+   661→   661→                      {isUploading ? (
+   662→   662→                        <Loader2 className="h-4 w-4 animate-spin" />
+   663→   663→                      ) : (
+   664→   664→                        <FileUp className="h-4 w-4" />
+   665→   665→                      )}
+   666→   666→                      Subir ficha técnica (PDF)
+   667→   667→                    </Button>
+   668→   668→                  </span>
+   669→   669→                </TooltipTrigger>
+   670→   670→                <TooltipContent className="max-w-[260px] text-xs leading-relaxed">
+   671→   671→                  El PDF se guarda en la carpeta datasheets del proyecto y queda disponible en la lista
+   672→   672→                </TooltipContent>
+   673→   673→              </Tooltip>
+   674→   674→              <Tooltip>
+   675→   675→                <TooltipTrigger asChild>
+   676→   676→                  <span className="inline-flex shrink-0">
+   677→   677→                    <Button
+   678→   678→                      variant="outline"
+   679→   679→                      onClick={handleResync}
+   680→   680→                      disabled={isResyncing}
+   681→   681→                      className="gap-2 shrink-0 h-10"
+   682→   682→                    >
+   683→   683→                      <RefreshCw className={cn('h-4 w-4', isResyncing && 'animate-spin')} />
+   684→   684→                      Resincronizar
+   685→   685→                    </Button>
+   686→   686→                  </span>
+   687→   687→                </TooltipTrigger>
+   688→   688→                <TooltipContent className="max-w-[260px] text-xs leading-relaxed">
+   689→   689→                  Importa a la lista los PDF nuevos de datasheets/ y uploads/
+   690→   690→                </TooltipContent>
+   691→   691→              </Tooltip>
+   692→   692→              {selected && (
+   693→   693→                <AlertDialog>
+   694→   694→                  <AlertDialogTrigger asChild>
+   695→   695→                    <Tooltip>
+   696→   696→                      <TooltipTrigger asChild>
+   697→   697→                        <span className="inline-flex shrink-0">
+   698→   698→                          <Button
+   699→   699→                            variant="outline"
+   700→   700→                            className="gap-2 shrink-0 text-red-600 hover:text-red-700 hover:bg-red-50 h-10 w-10"
+   701→   701→                            aria-label="Eliminar ficha técnica"
+   702→   702→                          >
+   703→   703→                            <Trash2 className="h-4 w-4" />
+   704→   704→                          </Button>
+   705→   705→                        </span>
+   706→   706→                      </TooltipTrigger>
+   707→   707→                      <TooltipContent className="max-w-[240px] text-xs leading-relaxed">
+   708→   708→                        Elimina la ficha seleccionada del proyecto y de la BD local
+   709→   709→                      </TooltipContent>
+   710→   710→                    </Tooltip>
+   711→   711→                  </AlertDialogTrigger>
+   712→   712→                  <AlertDialogContent>
+   713→   713→                    <AlertDialogHeader>
+   714→   714→                      <AlertDialogTitle>¿Eliminar ficha técnica?</AlertDialogTitle>
+   715→   715→                      <AlertDialogDescription>
+   716→   716→                        Se eliminará <strong>{selected.originalName}</strong> de la carpeta datasheets y de
+   717→   717→                        la base de datos local. Los productos extraídos de ella se conservan.
+   718→   718→                      </AlertDialogDescription>
+   719→   719→                    </AlertDialogHeader>
+   720→   720→                    <AlertDialogFooter>
+   721→   721→                      <AlertDialogCancel>Cancelar</AlertDialogCancel>
+   722→   722→                      <AlertDialogAction
+   723→   723→                        onClick={() => handleDelete(selected.id)}
+   724→   724→                        className="bg-red-600 hover:bg-red-700 text-white"
+   725→   725→                      >
+   726→   726→                        Eliminar
+   727→   727→                      </AlertDialogAction>
+   728→   728→                    </AlertDialogFooter>
+   729→   729→                  </AlertDialogContent>
+   730→   730→                </AlertDialog>
+   731→   731→              )}
+   732→   732→            </div>
+   733→   733→
+   734→   734→            {/* Folder hint */}
+   735→   735→            <div className="flex items-start gap-1.5 text-xs text-muted-foreground px-0.5">
+   736→   736→              <FolderOpen className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+   737→   737→              <span className="break-all">
+   738→   738→                Los PDF se guardan y se leen desde la carpeta del proyecto{' '}
+   739→   739→                <code className="font-mono">datasheets/</code>
+   740→   740→                {folder && <> (<code className="font-mono">{folder}</code>)</>} — también puedes copiar
+   741→   741→                PDFs ahí manualmente o en <code className="font-mono">uploads/</code> y presionar
+   742→   742→                Resincronizar.
+   743→   743→              </span>
+   744→   744→            </div>
+   745→   745→          </div>
+   746→   746→        </div>
+   747→   747→
+   748→   748→        {/* Component matcher — one key value resolves the whole row from the global DB */}
+   749→   749→        <SpecsMatcher seed={matchSeed} seedKey={matchSeedKey} onApply={handleSpecApply} />
+   750→   750→
+   751→   751→        {/* Data form */}
+   752→   752→        <div className="rounded-lg border">
+   753→   753→          <div className="flex items-center justify-between px-4 py-2.5 border-b bg-muted/40">
+   754→   754→            <span className="text-sm font-semibold flex items-center gap-2">
+   755→   755→              <ListChecks className="h-4 w-4 text-hp-blue" />
+   756→   756→              Datos del producto
+   757→   757→            </span>
+   758→   758→            <span className="text-xs text-muted-foreground">
+   759→   759→              {nonEmptyCount} campos con datos
+   760→   760→              {hasChanges && ' • sin guardar'}
+   761→   761→            </span>
+   762→   762→          </div>
+   763→   763→          <p className="px-4 pt-3 text-xs text-muted-foreground leading-relaxed">
+   764→   764→            Modelo/SKU, número de parte y datos físicos. Los componentes (procesador, RAM, gráficos,
+   765→   765→            almacenamiento y pantalla) se estandarizan en el panel <strong>Componentes — BD global</strong> de arriba.
+   766→   766→          </p>
+   767→   767→          <div className="p-4 pt-3 max-h-[560px] overflow-y-auto custom-scrollbar">
+   768→   768→            <ProductFieldsForm
+   769→   769→              data={formData}
+   770→   770→              onChange={handleFieldChange}
+   771→   771→              disabled={isExtracting}
+   772→   772→              highlightIds={filledIds}
+   773→   773→            />
+   774→   774→          </div>
+   775→   775→        </div>
+   776→   776→
+   777→   777→        {/* Save / Sync actions */}
+   778→   778→        <div className="flex flex-col sm:flex-row gap-3">
+   779→   779→          <Tooltip>
+   780→   780→            <TooltipTrigger asChild>
+   781→   781→              <span className="inline-flex flex-1">
+   782→   782→                <Button
+   783→   783→                  onClick={handleSave}
+   784→   784→                  disabled={isSaving || isExtracting || isPublishing || (!formData.sku?.trim() && !formData.nombre?.trim())}
+   785→   785→                  className="flex-1 gap-2 h-10"
+   786→   786→                  variant="outline"
+   787→   787→                >
+   788→   788→                  {isSaving ? (
+   789→   789→                    <Loader2 className="h-4 w-4 animate-spin" />
+   790→   790→                  ) : (
+   791→   791→                    <Save className="h-4 w-4" />
+   792→   792→                  )}
+   793→   793→                  {savedProductId ? 'Guardar cambios' : 'Guardar en BD local'}
+   794→   794→                </Button>
+   795→   795→              </span>
+   796→   796→            </TooltipTrigger>
+   797→   797→            <TooltipContent className="max-w-[260px] text-xs leading-relaxed">
+   798→   798→              Guarda el equipo en la base de datos local del extractor
+   799→   799→            </TooltipContent>
+   800→   800→          </Tooltip>
+   801→   801→          <Tooltip>
+   802→   802→            <TooltipTrigger asChild>
+   803→   803→              <span className="inline-flex flex-1">
+   804→   804→                <Button
+   805→   805→                  onClick={handleSync}
+   806→   806→                  disabled={
+   807→   807→                    isPublishing ||
+   808→   808→                    isSaving ||
+   809→   809→                    isExtracting ||
+   810→   810→                    !savedProductId ||
+   811→   811→                    hasChanges ||
+   812→   812→                    (!formData.sku?.trim() && !formData.nombre?.trim())
+   813→   813→                  }
+   814→   814→                  className={cn(
+   815→   815→                    'flex-1 gap-2 h-10',
+   816→   816→                    'bg-hp-blue hover:bg-hp-blue/90 text-white'
+   817→   817→                  )}
+   818→   818→                >
+   819→   819→                  {isPublishing ? (
+   820→   820→                    <Loader2 className="h-4 w-4 animate-spin" />
+   821→   821→                  ) : (
+   822→   822→                    <CloudUpload className="h-4 w-4" />
+   823→   823→                  )}
+   824→   824→                  {isPublished ? 'Sincronizar de nuevo' : 'Sincronizar a BD global'}
+   825→   825→                </Button>
+   826→   826→              </span>
+   827→   827→            </TooltipTrigger>
+   828→   828→            <TooltipContent className="max-w-[280px] text-xs leading-relaxed">
+   829→   829→              {!savedProductId || hasChanges
+   830→   830→                ? 'Guarda el equipo en la BD local para habilitar la sincronización — un equipo sin guardar no se puede sincronizar'
+   831→   831→                : 'Sincroniza la BD global (getdata), verifica que no exista otro equipo con el mismo Modelo + No. de parte y solo entonces lo envía (addproduct)'}
+   832→   832→            </TooltipContent>
+   833→   833→          </Tooltip>
+   834→   834→        </div>
+   835→   835→
+   836→   836→        {/* Sync rule hint: unsaved equipos cannot be synchronized */}
+   837→   837→        {(!savedProductId || hasChanges) && (
+   838→   838→          <p className="text-xs text-amber-600 flex items-start gap-1.5 -mt-1">
+   839→   839→            <CircleAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+   840→   840→            <span>
+   841→   841→              Un equipo sin guardar no se puede sincronizar — primero usa «{savedProductId ? 'Guardar cambios' : 'Guardar en BD local'}».
+   842→   842→              Al sincronizar se consulta la BD global y si ya existe un equipo con el mismo Modelo + No. de parte no se enviará.
+   843→   843→            </span>
+   844→   844→          </p>
+   845→   845→        )}
+   846→   846→
+   847→   847→        {savedProductId && (
+   848→   848→          <Separator />
+   849→   849→        )}
+   850→   850→        {savedProductId && (
+   851→   851→          <div className="flex items-center gap-2 text-xs text-muted-foreground flex-wrap">
+   852→   852→            <span>Estado:</span>
+   853→   853→            {isPublished ? (
+   854→   854→              <Badge className="bg-green-100 text-green-700 hover:bg-green-100">Sincronizado en BD global</Badge>
+   855→   855→            ) : (
+   856→   856→              <Badge variant="secondary">Solo en BD local</Badge>
+   857→   857→            )}
+   858→   858→            {hasChanges && isPublished && (
+   859→   859→              <span className="text-orange-600">· cambios sin sincronizar</span>
+   860→   860→            )}
+   861→   861→          </div>
+   862→   862→        )}
+   863→   863→      </div>
+   864→   864→    </div>
+   865→   865→  );
+   866→   866→}
+   867→   867→

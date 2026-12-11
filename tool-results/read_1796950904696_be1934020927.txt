@@ -1,0 +1,756 @@
+     1→     1→/**
+     2→     2→ * Spec standardization engine — compares values (extracted by the LLM or
+     3→     3→ * typed by the user) against the specs database synced from the global DB
+     4→     4→ * (CPUs, GPUs, Ram, Storage, Screens).
+     5→     5→ *
+     6→     6→ * Core idea: each category has ONE identifying "key" value. Selecting it
+     7→     7→ * resolves every other attribute from the global DB row:
+     8→     8→ *   - CPUs       → key = SERIE (e.g. "1340P") → modelo, marca, turbo, núcleos, IA
+     9→     9→ *   - Ram        → key = Frecuencia (e.g. "3200") → tipo (DDR4-SDRAM...) + capacidades válidas
+    10→    10→ *   - GPUs       → key = FAMILY + SERIE (+VRAM) → marca, tipo
+    11→    11→ *   - Storage    → key = Capacidad + Tipo
+    12→    12→ *   - Screens    → 5 independent datasets (pulgadas, tipo, resolución, refresco, nits)
+    13→    13→ *
+    14→    14→ * Pure functions — no DB access (routes inject the rows).
+    15→    15→ */
+    16→    16→
+    17→    17→export interface SpecRowInput {
+    18→    18→  id: string;
+    19→    19→  category: string;
+    20→    20→  datasetKey: string;
+    21→    21→  data: Record<string, unknown>;
+    22→    22→}
+    23→    23→
+    24→    24→export interface SpecInfoChip {
+    25→    25→  label: string;
+    26→    26→  value: string;
+    27→    27→}
+    28→    28→
+    29→    29→export interface SpecCandidate {
+    30→    30→  specId: string;
+    31→    31→  category: string;
+    32→    32→  datasetKey: string;
+    33→    33→  /** Identifying value shown prominently in the dropdown (SERIE, frecuencia, ...) */
+    34→    34→  primary: string;
+    35→    35→  /** Canonical composed value to write into the product field */
+    36→    36→  composed: string;
+    37→    37→  /** Full row contents rendered as informational chips */
+    38→    38→  info: SpecInfoChip[];
+    39→    39→  score: number;
+    40→    40→  /** RAM rows: ALL capacities valid for this frequency (picker options). */
+    41→    41→  capacityOptions?: string[];
+    42→    42→  /** Local downloaded image (batchs-cpu / batchs-gpus), when the row has one. */
+    43→    43→  imagen?: string;
+    44→    44→}
+    45→    45→
+    46→    46→export type MatchableFieldId = 'procesador' | 'memoria' | 'graficos' | 'almacenamiento' | 'pantalla';
+    47→    47→
+    48→    48→export const MATCHABLE_FIELDS: MatchableFieldId[] = [
+    49→    49→  'procesador',
+    50→    50→  'memoria',
+    51→    51→  'graficos',
+    52→    52→  'almacenamiento',
+    53→    53→  'pantalla',
+    54→    54→];
+    55→    55→
+    56→    56→/** Minimum search score for a candidate to be auto-applied. */
+    57→    57→export const AUTO_APPLY_THRESHOLD = 6;
+    58→    58→
+    59→    59→/** Normalize: lowercase, strip diacritics/™®, collapse spaces. Keeps ×, ", ., /, -, digits. */
+    60→    60→export function normText(s: unknown): string {
+    61→    61→  return String(s ?? '')
+    62→    62→    .toLowerCase()
+    63→    63→    .normalize('NFD')
+    64→    64→    .replace(/[\u0300-\u036f]/g, '')
+    65→    65→    .replace(/[™®©℠]/g, '')
+    66→    66→    .replace(/×/g, 'x')
+    67→    67→    .replace(/\s+/g, ' ')
+    68→    68→    .trim();
+    69→    69→}
+    70→    70→
+    71→    71→/** normText with ALL whitespace removed — for numeric+unit comparisons ("4 GB" ↔ "4gb"). */
+    72→    72→function squash(s: unknown): string {
+    73→    73→  return normText(s).replace(/\s+/g, '');
+    74→    74→}
+    75→    75→
+    76→    76→function tokenize(value: string): string[] {
+    77→    77→  const out: string[] = [];
+    78→    78→  for (const raw of normText(value).split(/\s+/)) {
+    79→    79→    const cleaned = raw.replace(/^[^a-z0-9×."'-]+|[^a-z0-9×."'-]+$/gi, '');
+    80→    80→    if (!cleaned) continue;
+    81→    81→    out.push(cleaned);
+    82→    82→    // Split hyphenated/slash tokens ("i5-1334u" → "i5" + "1334u") because the
+    83→    83→    // global sheets store those parts in separate columns
+    84→    84→    if (/[-/;,]/.test(cleaned)) {
+    85→    85→      for (const p of cleaned.split(/[-/;,]+/)) {
+    86→    86→        const t = p.trim();
+    87→    87→        if (t && (t.length >= 2 || /\d/.test(t))) out.push(t);
+    88→    88→      }
+    89→    89→    }
+    90→    90→  }
+    91→    91→  return [...new Set(out)];
+    92→    92→}
+    93→    93→
+    94→    94→// ─── Category field accessors ────────────────────────────────────────────────
+    95→    95→
+    96→    96→function rowVal(row: Record<string, unknown>, patterns: RegExp[]): string {
+    97→    97→  for (const key of Object.keys(row)) {
+    98→    98→    const nk = normText(key);
+    99→    99→    for (const p of patterns) {
+   100→   100→      if (p.test(nk)) return String(row[key] ?? '').trim();
+   101→   101→    }
+   102→   102→  }
+   103→   103→  return '';
+   104→   104→}
+   105→   105→
+   106→   106→function rowValExact(row: Record<string, unknown>, names: string[]): string {
+   107→   107→  for (const name of names) {
+   108→   108→    for (const key of Object.keys(row)) {
+   109→   109→      if (normText(key) === name) return String(row[key] ?? '').trim();
+   110→   110→    }
+   111→   111→  }
+   112→   112→  return '';
+   113→   113→}
+   114→   114→
+   115→   115→export function cpuFields(row: Record<string, unknown>) {
+   116→   116→  return {
+   117→   117→    brand: rowValExact(row, ['brand']),
+   118→   118→    modelo: rowValExact(row, ['modelo']),
+   119→   119→    serie: rowValExact(row, ['serie']),
+   120→   120→    turbo: rowVal(row, [/frecuencia/, /turbo/, /velocidad/, /speed/]),
+   121→   121→    cores: rowVal(row, [/^cores$/, /^nucleos$/]),
+   122→   122→    ia: rowVal(row, [/^ia$/]),
+   123→   123→  };
+   124→   124→}
+   125→   125→
+   126→   126→export function ramFields(row: Record<string, unknown>) {
+   127→   127→  return {
+   128→   128→    frecuencia: rowVal(row, [/frecuencia/, /frequency/]),
+   129→   129→    tipo: rowVal(row, [/^tipo$/, /^type$/]),
+   130→   130→    capacidades: rowVal(row, [/capacidad/, /capacity/]),
+   131→   131→  };
+   132→   132→}
+   133→   133→
+   134→   134→/** Split the RAM row's comma list of valid capacities ("2 GB,4 GB,8 GB"). */
+   135→   135→function ramCapacityOptions(raw: string): string[] {
+   136→   136→  return String(raw ?? '')
+   137→   137→    .split(',')
+   138→   138→    .map((t) => t.trim())
+   139→   139→    .filter(Boolean);
+   140→   140→}
+   141→   141→
+   142→   142→export function gpuFields(row: Record<string, unknown>) {
+   143→   143→  return {
+   144→   144→    tipo: rowVal(row, [/gpu\/tipo/, /^tipo$/, /^type$/]),
+   145→   145→    brand: rowVal(row, [/gpu\/brand/, /brand/, /marca/]),
+   146→   146→    family: rowVal(row, [/gpu\/family/, /family/, /familia/, /linea/]),
+   147→   147→    serie: rowVal(row, [/gpu\/serie/, /^serie$/, /serie$/, /model/]),
+   148→   148→    vram: rowVal(row, [/vram/, /memoria dedicada/]),
+   149→   149→  };
+   150→   150→}
+   151→   151→
+   152→   152→export function storageFields(row: Record<string, unknown>) {
+   153→   153→  return {
+   154→   154→    capacidad: rowVal(row, [/capacidad/, /capacity/, /size/]),
+   155→   155→    tipo: rowVal(row, [/^tipo$/, /^type$/]),
+   156→   156→  };
+   157→   157→}
+   158→   158→
+   159→   159→/** Filter out noise values (empty, N/A, 🔒 Row IDs, ...) */
+   160→   160→function chip(label: string, value: string): SpecInfoChip | null {
+   161→   161→  const v = value.trim();
+   162→   162→  if (!v || /^n\/?\/?a$/i.test(v) || /^row id$/i.test(label)) return null;
+   163→   163→  return { label: label.charAt(0).toUpperCase() + label.slice(1), value: v };
+   164→   164→}
+   165→   165→
+   166→   166→// ─── Composition (aligned with the global product sync format) ───────────────
+   167→   167→
+   168→   168→const CORE_WORDS: Record<number, string> = {
+   169→   169→  2: 'Dual Core', 3: 'Tri Core', 4: 'Quad Core', 5: 'Penta Core', 6: 'Hexa Core',
+   170→   170→  7: 'Hepta Core', 8: 'Octa Core', 9: 'Nona Core', 10: 'Deca Core',
+   171→   171→  12: 'Dodeca Core', 14: 'Tetradeca Core', 16: 'Hexadeca Core', 18: 'Octadeca Core',
+   172→   172→  20: 'Icosa Core', 24: 'Tetracosa Core', 32: 'Dotriaconta Core', 64: 'Hexacontatetra Core',
+   173→   173→};
+   174→   174→
+   175→   175→function coresLabel(raw: string): string | null {
+   176→   176→  const n = parseInt(raw, 10);
+   177→   177→  if (!Number.isFinite(n) || n <= 0) return null;
+   178→   178→  return `${CORE_WORDS[n] || `${n} Core`} (${n}) núcleos`;
+   179→   179→}
+   180→   180→
+   181→   181→/** Pick the entry of a comma list that appears in the query (else the first). */
+   182→   182→function pickFromList(list: string, query: string): string {
+   183→   183→  const entries = String(list ?? '')
+   184→   184→    .split(',')
+   185→   185→    .map((t) => t.trim())
+   186→   186→    .filter(Boolean);
+   187→   187→  if (entries.length <= 1) return entries[0] || '';
+   188→   188→  const nq = normText(query);
+   189→   189→  const nsq = squash(query);
+   190→   190→  // 1. Full entry matches ("DDR3L-SDRAM" ⊆ query)
+   191→   191→  for (const e of entries) {
+   192→   192→    if (nq.includes(normText(e)) || nsq.includes(squash(e))) return e;
+   193→   193→  }
+   194→   194→  // 2. Base token before "-" matches (datasheets say "DDR4", rows say
+   195→   195→  //    "DDR4-SDRAM" — same trick for "DDR3L")
+   196→   196→  for (const e of entries) {
+   197→   197→    const base = normText(e).split('-')[0];
+   198→   198→    if (base && base.length >= 3 && (nq.includes(base) || nsq.includes(squash(base)))) return e;
+   199→   199→  }
+   200→   200→  return entries[0] || '';
+   201→   201→}
+   202→   202→
+   203→   203→export function composeCpu(row: Record<string, unknown>): string {
+   204→   204→  const f = cpuFields(row);
+   205→   205→  // Identity part joined with spaces (matches the global sync format:
+   206→   206→  // "Intel® Core™ i5 1340P"), attributes appended with " · ".
+   207→   207→  const identity = [f.brand, f.modelo, f.serie].filter(Boolean).join(' ');
+   208→   208→  const attrs: string[] = [];
+   209→   209→  const cores = coresLabel(f.cores);
+   210→   210→  if (cores) attrs.push(cores);
+   211→   211→  if (f.turbo) attrs.push(f.turbo);
+   212→   212→  if (/^true$/i.test(f.ia)) attrs.push('IA');
+   213→   213→  return [identity, ...attrs].filter(Boolean).join(' · ');
+   214→   214→}
+   215→   215→
+   216→   216→/** Compose RAM value: capacity comes from the extraction/user (row lists all valid ones). */
+   217→   217→export function composeRam(row: Record<string, unknown>, capacity: string, query = ''): string {
+   218→   218→  const f = ramFields(row);
+   219→   219→  const tipo = pickFromList(f.tipo, query || capacity);
+   220→   220→  const freq = f.frecuencia ? `${f.frecuencia}` : '';
+   221→   221→  return [capacity.trim(), tipo, freq].filter(Boolean).join(' ');
+   222→   222→}
+   223→   223→
+   224→   224→export function composeGpu(row: Record<string, unknown>): string {
+   225→   225→  const f = gpuFields(row);
+   226→   226→  // When the serie already contains the family ("Iris® XE Graphics" ⊇
+   227→   227→  // "Graphics"), drop the family to avoid "Intel® Graphics Iris® XE Graphics".
+   228→   228→  let family = f.family;
+   229→   229→  if (family && f.serie && normText(f.serie).includes(normText(family))) family = '';
+   230→   230→  if (family && f.serie && normText(family) === normText(f.serie)) family = '';
+   231→   231→  const parts = [f.brand, family, f.serie].filter(Boolean);
+   232→   232→  if (f.vram) parts.push(f.vram);
+   233→   233→  return parts.join(' ');
+   234→   234→}
+   235→   235→
+   236→   236→export function composeStorage(row: Record<string, unknown>, query = ''): string {
+   237→   237→  const f = storageFields(row);
+   238→   238→  return [f.capacidad, pickFromList(f.tipo, query)].filter(Boolean).join(' ');
+   239→   239→}
+   240→   240→
+   241→   241→export function composeGpuLabel(row: Record<string, unknown>): string {
+   242→   242→  const f = gpuFields(row);
+   243→   243→  const base = [f.family, f.serie].filter(Boolean).join(' ');
+   244→   244→  return f.vram ? `${base} · ${f.vram}` : base;
+   245→   245→}
+   246→   246→
+   247→   247→// ─── Screen components ───────────────────────────────────────────────────────
+   248→   248→
+   249→   249→export type ScreenComponentId = 'tamano' | 'resolucion' | 'refresco' | 'nits' | 'tipo';
+   250→   250→
+   251→   251→export const SCREEN_COMPONENTS: { id: ScreenComponentId; label: string; datasetPattern: RegExp }[] = [
+   252→   252→  { id: 'tamano', label: 'Pulgadas', datasetPattern: /pulgadas/i },
+   253→   253→  { id: 'resolucion', label: 'Resolución', datasetPattern: /resoluc/i },
+   254→   254→  { id: 'refresco', label: 'Refresco', datasetPattern: /refresco/i },
+   255→   255→  { id: 'nits', label: 'Brillo', datasetPattern: /nits/i },
+   256→   256→  { id: 'tipo', label: 'Tipo de panel', datasetPattern: /tipo de pantalla/i },
+   257→   257→];
+   258→   258→
+   259→   259→export interface ScreenComponents {
+   260→   260→  tamano?: string;
+   261→   261→  resolucion?: string;
+   262→   262→  refresco?: string;
+   263→   263→  nits?: string;
+   264→   264→  tipo?: string;
+   265→   265→}
+   266→   266→
+   267→   267→/** Assemble the composed "pantalla" value from validated components. */
+   268→   268→export function composePantalla(c: ScreenComponents): string {
+   269→   269→  const tamano = c.tamano
+   270→   270→    ? `${String(c.tamano).replace(/["”]+$/g, '').trim()}"`
+   271→   271→    : '';
+   272→   272→  return [tamano, c.resolucion, c.refresco, c.nits, c.tipo]
+   273→   273→    .map((v) => (v || '').trim())
+   274→   274→    .filter((v) => v && !/^n\/a$/i.test(v))
+   275→   275→    .join(' · ');
+   276→   276→}
+   277→   277→
+   278→   278→/**
+   279→   279→ * Split a composed/extracted pantalla value into its components so each one
+   280→   280→ * can be validated against its dataset (e.g. "15.6" · 1920×1080 FHD · 60Hz ·
+   281→   281→ * 250 nits · IPS").
+   282→   282→ */
+   283→   283→export function parseScreenComponents(value: string): ScreenComponents {
+   284→   284→  const out: ScreenComponents = {};
+   285→   285→  if (!value?.trim()) return out;
+   286→   286→
+   287→   287→  const text = value;
+   288→   288→  const ntext = normText(text);
+   289→   289→
+   290→   290→  // Resolution: 1920x1080 (+ optional name like FHD)
+   291→   291→  const resMatch = text.match(/(\d{3,4})\s*[x×]\s*(\d{3,4})(\s*[a-z0-9+]+)?/i);
+   292→   292→  if (resMatch) {
+   293→   293→    const name = resMatch[3] ? ` ${resMatch[3].trim().toUpperCase()}` : '';
+   294→   294→    out.resolucion = `${resMatch[1]}×${resMatch[2]}${name}`;
+   295→   295→  }
+   296→   296→
+   297→   297→  // Refresh: 60Hz / 120 Hz
+   298→   298→  const hz = ntext.match(/(\d{2,3})\s*hz\b/);
+   299→   299→  if (hz) out.refresco = `${hz[1]}Hz`;
+   300→   300→
+   301→   301→  // Nits: 250 nits / 250-nits / plain "300" near "nits"
+   302→   302→  const nits = ntext.match(/(\d{3,4})\s*nits?/) || ntext.match(/(\d{3,4})\s*cd/);
+   303→   303→  if (nits) out.nits = `${nits[1]} nits`;
+   304→   304→
+   305→   305→  // Size: 15.6" / 15.6 pulgadas / 14" — first decimal-ish number below 40
+   306→   306→  const sizeMatch = text.match(/(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:pulgadas|["””])/i)
+   307→   307→    || text.match(/\b(\d{1,2}[.,]\d{1,2})\b/);
+   308→   308→  if (sizeMatch) {
+   309→   309→    const n = parseFloat(sizeMatch[1].replace(',', '.'));
+   310→   310→    if (Number.isFinite(n) && n > 3 && n < 45) out.tamano = `${n}`;
+   311→   311→  }
+   312→   312→
+   313→   313→  // Panel type keywords (order matters: matches the dataset style
+   314→   314→  // "Antirreflejo/Mate OLED Multitáctil")
+   315→   315→  const tipoMap: [RegExp, string][] = [
+   316→   316→    [/brightview/i, 'BrightView'],
+   317→   317→    [/antirreflejo|anti-?glare|mate/i, 'Antirreflejo/Mate'],
+   318→   318→    [/oled/i, 'OLED'],
+   319→   319→    [/\bips\b/i, 'IPS'],
+   320→   320→    [/\bva\b/i, 'VA'],
+   321→   321→    [/\btn\b/i, 'TN'],
+   322→   322→    [/wled/i, 'WLED'],
+   323→   323→    [/lcd/i, 'LCD'],
+   324→   324→    [/t[áa]ctil|touch/i, 'Multitáctil'],
+   325→   325→  ];
+   326→   326→  const tipoParts: string[] = [];
+   327→   327→  for (const [re, label] of tipoMap) {
+   328→   328→    if (re.test(ntext) && !tipoParts.includes(label)) tipoParts.push(label);
+   329→   329→  }
+   330→   330→  if (tipoParts.length) {
+   331→   331→    const order = ['Antirreflejo/Mate', 'BrightView', 'OLED', 'IPS', 'VA', 'TN', 'WLED', 'LCD', 'Multitáctil'];
+   332→   332→    out.tipo = order.filter((t) => tipoParts.includes(t)).join(' ');
+   333→   333→  }
+   334→   334→
+   335→   335→  return out;
+   336→   336→}
+   337→   337→
+   338→   338→// ─── Search ──────────────────────────────────────────────────────────────────
+   339→   339→
+   340→   340→const FIELD_CATEGORY: Record<MatchableFieldId, RegExp> = {
+   341→   341→  procesador: /cpu|procesador|processor/i,
+   342→   342→  memoria: /ram|memoria|memory/i,
+   343→   343→  almacenamiento: /storage|almacenamiento|disco|drive/i,
+   344→   344→  graficos: /gpu|graf|video/i,
+   345→   345→  pantalla: /screen|pantalla|display|monitor/i,
+   346→   346→};
+   347→   347→
+   348→   348→export function categoryForField(fieldId: string): RegExp | null {
+   349→   349→  return FIELD_CATEGORY[fieldId as MatchableFieldId] ?? null;
+   350→   350→}
+   351→   351→
+   352→   352→/** Resolve the product field ("procesador") or raw sheet name ("CPUs") to the field id. */
+   353→   353→export function fieldForCategoryInput(input: string): MatchableFieldId | null {
+   354→   354→  const n = normText(input);
+   355→   355→  if (/^(cpu|procesador|processor)/.test(n)) return 'procesador';
+   356→   356→  if (/^(ram|memoria|memory)/.test(n)) return 'memoria';
+   357→   357→  if (/^(gpu|graf|video)/.test(n)) return 'graficos';
+   358→   358→  if (/^(storage|almacenamiento|disco|drive)/.test(n)) return 'almacenamiento';
+   359→   359→  if (/^(screen|pantalla|display|monitor)/.test(n)) return 'pantalla';
+   360→   360→  return null;
+   361→   361→}
+   362→   362→
+   363→   363→function screenDatasetOf(datasetKey: string, datasetLabel: string): ScreenComponentId | null {
+   364→   364→  const comp = SCREEN_COMPONENTS.find((c) => c.datasetPattern.test(datasetLabel));
+   365→   365→  if (comp) return comp.id;
+   366→   366→  // Fallback by range columns: A+B = tamaño, C = tipo, D = resolución, E = refresco, F = nits
+   367→   367→  const col = datasetKey.match(/!([A-Z]+)\d/);
+   368→   368→  if (col) {
+   369→   369→    const map: Record<string, ScreenComponentId> = { A: 'tamano', C: 'tipo', D: 'resolucion', E: 'refresco', F: 'nits' };
+   370→   370→    return map[col[1]] ?? null;
+   371→   371→  }
+   372→   372→  return null;
+   373→   373→}
+   374→   374→
+   375→   375→interface ScoredRow {
+   376→   376→  row: SpecRowInput;
+   377→   377→  score: number;
+   378→   378→  primary: string;
+   379→   379→  composed: string;
+   380→   380→  info: SpecInfoChip[];
+   381→   381→}
+   382→   382→
+   383→   383→function scoreRow(fieldId: MatchableFieldId, row: SpecRowInput, query: string): ScoredRow | null {
+   384→   384→  const tokens = tokenize(query);
+   385→   385→  if (!tokens.length) return null;
+   386→   386→  const d = row.data;
+   387→   387→  let score = 0;
+   388→   388→
+   389→   389→  if (fieldId === 'procesador') {
+   390→   390→    const f = cpuFields(d);
+   391→   391→    const ns = squash(f.serie);
+   392→   392→    for (const t of tokens) {
+   393→   393→      const st = squash(t);
+   394→   394→      if (ns && ns === st) score += 12;
+   395→   395→      else if (ns && ns.includes(st) && st.length >= 3) score += 10;
+   396→   396→      else if (normText(f.modelo).includes(normText(t))) score += 4;
+   397→   397→      else if (normText(f.brand).includes(normText(t))) score += 2;
+   398→   398→    }
+   399→   399→    if (score <= 0) return null;
+   400→   400→    return {
+   401→   401→      row,
+   402→   402→      score,
+   403→   403→      primary: [f.serie, f.modelo].filter(Boolean).join(' — ') || '(sin serie)',
+   404→   404→      composed: composeCpu(d),
+   405→   405→      info: [
+   406→   406→        chip('marca', f.brand),
+   407→   407→        chip('modelo', f.modelo),
+   408→   408→        chip('serie', f.serie),
+   409→   409→        chip('turbo', f.turbo),
+   410→   410→        chip('núcleos', f.cores ? `${f.cores}` : ''),
+   411→   411→        chip('IA', /^true$/i.test(f.ia) ? 'Sí' : /^false$/i.test(f.ia) ? 'No' : ''),
+   412→   412→      ].filter(Boolean) as SpecInfoChip[],
+   413→   413→    };
+   414→   414→  }
+   415→   415→
+   416→   416→  if (fieldId === 'memoria') {
+   417→   417→    const f = ramFields(d);
+   418→   418→    const nfreq = squash(f.frecuencia);
+   419→   419→    for (const t of tokens) {
+   420→   420→      const st = squash(t);
+   421→   421→      if (nfreq && nfreq === st) score += 12;
+   422→   422→      else if (nfreq && nfreq.startsWith(st) && st.length >= 3) score += 6;
+   423→   423→      if (/^(ddr|lpddr|sdram)/.test(st) && normText(f.tipo).includes(normText(t))) score += 4;
+   424→   424→      if (/^\d+\s*(gb|tb)$/.test(st) && squash(f.capacidades).includes(st)) score += 1;
+   425→   425→    }
+   426→   426→    if (score <= 0) return null;
+   427→   427→    // Info card shows ONLY the found values: frequency + the type picked for
+   428→   428→    // this query (the row's full capacity list is NEVER dumped here — the
+   429→   429→    // selected capacity appears in the card and in the picker below).
+   430→   430→    return {
+   431→   431→      row,
+   432→   432→      score,
+   433→   433→      primary: f.frecuencia ? `${f.frecuencia} MHz` : '(sin frecuencia)',
+   434→   434→      // Capacity is intentionally excluded: it is chosen by the user/extracted
+   435→   435→      // value (the row lists ALL valid capacities) and prepended client-side.
+   436→   436→      composed: composeRam(d, '', query),
+   437→   437→      capacityOptions: ramCapacityOptions(f.capacidades),
+   438→   438→      info: [
+   439→   439→        chip('frecuencia', f.frecuencia ? `${f.frecuencia} MHz` : ''),
+   440→   440→        chip('tipo', pickFromList(f.tipo, query)),
+   441→   441→      ].filter(Boolean) as SpecInfoChip[],
+   442→   442→    };
+   443→   443→  }
+   444→   444→
+   445→   445→  if (fieldId === 'graficos') {
+   446→   446→    const f = gpuFields(d);
+   447→   447→    const nserie = squash(f.serie);
+   448→   448→    for (const t of tokens) {
+   449→   449→      const st = squash(t);
+   450→   450→      if (nserie && nserie === st) score += 11;
+   451→   451→      else if (nserie && nserie.includes(st) && st.length >= 3) score += 9;
+   452→   452→      else if (normText(f.family).includes(normText(t)) && t.length >= 2) score += 5;
+   453→   453→      else if (squash(f.vram).includes(st) && /\d/.test(st)) score += 3;
+   454→   454→      else if (normText(f.brand).includes(normText(t))) score += 2;
+   455→   455→      else if (normText(f.tipo).includes(normText(t))) score += 1;
+   456→   456→    }
+   457→   457→    if (score <= 0) return null;
+   458→   458→    return {
+   459→   459→      row,
+   460→   460→      score,
+   461→   461→      primary: composeGpuLabel(d) || '(sin serie)',
+   462→   462→      composed: composeGpu(d),
+   463→   463→      info: [
+   464→   464→        chip('tipo', f.tipo),
+   465→   465→        chip('marca', f.brand),
+   466→   466→        chip('familia', f.family),
+   467→   467→        chip('serie', f.serie),
+   468→   468→        chip('VRAM', f.vram),
+   469→   469→      ].filter(Boolean) as SpecInfoChip[],
+   470→   470→    };
+   471→   471→  }
+   472→   472→
+   473→   473→  if (fieldId === 'almacenamiento') {
+   474→   474→    const f = storageFields(d);
+   475→   475→    const capNums = (f.capacidad.match(/\d+(\.\d+)?/g) || []).map((n) => squash(n));
+   476→   476→    for (const t of tokens) {
+   477→   477→      const st = squash(t);
+   478→   478→      if (!st) continue;
+   479→   479→      // Numeric tokens must match a capacity number EXACTLY ("1" must not
+   480→   480→      // hit "120") — units are compared separately.
+   481→   481→      if (/^\d+(\.\d+)?$/.test(st)) {
+   482→   482→        if (capNums.includes(st)) score += 10;
+   483→   483→        continue;
+   484→   484→      }
+   485→   485→      if (/^(tb|gb)$/.test(st)) {
+   486→   486→        if (normText(f.capacidad).includes(st)) score += 3;
+   487→   487→        continue;
+   488→   488→      }
+   489→   489→      if (st.length >= 2 && normText(f.tipo).includes(st)) score += 7;
+   490→   490→    }
+   491→   491→    if (score <= 0) return null;
+   492→   492→    return {
+   493→   493→      row,
+   494→   494→      score,
+   495→   495→      primary: [f.capacidad, pickFromList(f.tipo, query)].filter(Boolean).join(' ') || '(fila vacía)',
+   496→   496→      composed: composeStorage(d, query),
+   497→   497→      info: [
+   498→   498→        chip('capacidad', f.capacidad),
+   499→   499→        chip('tipo', f.tipo),
+   500→   500→      ].filter(Boolean) as SpecInfoChip[],
+   501→   501→    };
+   502→   502→  }
+   503→   503→
+   504→   504→  // pantalla — row belongs to one component dataset
+   505→   505→  const comp = screenDatasetOf(row.datasetKey, Object.keys(d).join(' '));
+   506→   506→  const valueKeys = Object.keys(d);
+   507→   507→  const value =
+   508→   508→    valueKeys
+   509→   509→      .filter((k) => !/row id/i.test(k))
+   510→   510→      .map((k) => String(d[k] ?? '').trim())
+   511→   511→      .find((v) => v && !/^n\/a$/i.test(v)) || '';
+   512→   512→  if (!value) return null;
+   513→   513→
+   514→   514→  for (const t of tokens) {
+   515→   515→    const st = squash(t);
+   516→   516→    if (!st || st.length < 2) continue;
+   517→   517→    // Exact dataset value ranks above partial containment ("60hz" vs "160hz")
+   518→   518→    if (squash(value) === st) score += 10;
+   519→   519→    else if (squash(value).includes(st)) score += 8;
+   520→   520→  }
+   521→   521→  if (score <= 0) return null;
+   522→   522→  return {
+   523→   523→    row,
+   524→   524→    score,
+   525→   525→    primary: value,
+   526→   526→    composed: value,
+   527→   527→    info: valueKeys
+   528→   528→      .filter((k) => !/row id/i.test(k))
+   529→   529→      .map((k) => chip(k, String(d[k] ?? '')))
+   530→   530→      .filter(Boolean) as SpecInfoChip[],
+   531→   531→  };
+   532→   532→}
+   533→   533→
+   534→   534→export interface SearchResult {
+   535→   535→  fieldId: MatchableFieldId;
+   536→   536→  query: string;
+   537→   537→  /** Optional sub-component for pantalla datasets */
+   538→   538→  screenComponent?: ScreenComponentId;
+   539→   539→  results: SpecCandidate[];
+   540→   540→}
+   541→   541→
+   542→   542→/** Local image path stored inside a spec row's flexible JSON. */
+   543→   543→function imagenOf(data: Record<string, unknown>): string | undefined {
+   544→   544→  const v = data._imagenLocal;
+   545→   545→  return typeof v === 'string' && v.trim() ? v : undefined;
+   546→   546→}
+   547→   547→
+   548→   548→/**
+   549→   549→ * Search the spec rows of a category for candidates matching `query`.
+   550→   550→ * Optionally restrict screen datasets to one component (tamano, resolucion...).
+   551→   551→ */
+   552→   552→export function searchSpecs(
+   553→   553→  fieldId: MatchableFieldId,
+   554→   554→  query: string,
+   555→   555→  rows: SpecRowInput[],
+   556→   556→  options: { screenComponent?: ScreenComponentId; limit?: number } = {}
+   557→   557→): SearchResult {
+   558→   558→  const catRe = FIELD_CATEGORY[fieldId];
+   559→   559→  const limit = options.limit ?? 14;
+   560→   560→  if (!catRe || !query?.trim()) {
+   561→   561→    return { fieldId, query, screenComponent: options.screenComponent, results: [] };
+   562→   562→  }
+   563→   563→
+   564→   564→  let pool = rows.filter((r) => catRe.test(r.category));
+   565→   565→  if (fieldId === 'pantalla' && options.screenComponent) {
+   566→   566→    pool = pool.filter((r) => screenDatasetOf(r.datasetKey, Object.keys(r.data).join(' ')) === options.screenComponent);
+   567→   567→  }
+   568→   568→
+   569→   569→  const scored: SpecCandidate[] = [];
+   570→   570→  for (const row of pool) {
+   571→   571→    const s = scoreRow(fieldId, row, query);
+   572→   572→    if (s && s.score > 0) {
+   573→   573→      scored.push({
+   574→   574→        specId: row.id,
+   575→   575→        category: row.category,
+   576→   576→        datasetKey: row.datasetKey,
+   577→   577→        primary: s.primary,
+   578→   578→        composed: s.composed,
+   579→   579→        info: s.info,
+   580→   580→        score: s.score,
+   581→   581→        capacityOptions: s.capacityOptions,
+   582→   582→        imagen: imagenOf(row.data),
+   583→   583→      });
+   584→   584→    }
+   585→   585→  }
+   586→   586→
+   587→   587→  scored.sort((a, b) => b.score - a.score);
+   588→   588→
+   589→   589→  // Prefer exact-key matches first, then deduplicate by composed value
+   590→   590→  const seen = new Set<string>();
+   591→   591→  const unique: SpecCandidate[] = [];
+   592→   592→  for (const c of scored) {
+   593→   593→    const key = `${normText(c.primary)}|${normText(c.composed)}`;
+   594→   594→    if (seen.has(key)) continue;
+   595→   595→    seen.add(key);
+   596→   596→    unique.push(c);
+   597→   597→    if (unique.length >= limit) break;
+   598→   598→  }
+   599→   599→
+   600→   600→  return { fieldId, query, screenComponent: options.screenComponent, results: unique };
+   601→   601→}
+   602→   602→
+   603→   603→// ─── Browse mode — ALL available options of a category/dataset ──────────────
+   604→   604→
+   605→   605→/**
+   606→   606→ * Build the full list of available spec values for a field (browse mode).
+   607→   607→ * Used when NOTHING was extracted from the datasheet: the dropdown must still
+   608→   608→ * offer every value available in the specs DB (e.g. screen refresh rates).
+   609→   609→ * Rows are NOT scored — they come in sheet order, deduplicated.
+   610→   610→ */
+   611→   611→export function browseOptions(
+   612→   612→  fieldId: MatchableFieldId,
+   613→   613→  rows: SpecRowInput[],
+   614→   614→  options: { screenComponent?: ScreenComponentId; limit?: number } = {}
+   615→   615→): SpecCandidate[] {
+   616→   616→  const catRe = FIELD_CATEGORY[fieldId];
+   617→   617→  const limit = options.limit ?? 200;
+   618→   618→  if (!catRe) return [];
+   619→   619→
+   620→   620→  let pool = rows.filter((r) => catRe.test(r.category));
+   621→   621→  if (fieldId === 'pantalla' && options.screenComponent) {
+   622→   622→    pool = pool.filter(
+   623→   623→      (r) => screenDatasetOf(r.datasetKey, Object.keys(r.data).join(' ')) === options.screenComponent
+   624→   624→    );
+   625→   625→  }
+   626→   626→
+   627→   627→  const seen = new Set<string>();
+   628→   628→  const out: SpecCandidate[] = [];
+   629→   629→
+   630→   630→  for (const row of pool) {
+   631→   631→    const d = row.data;
+   632→   632→    let cand: Pick<SpecCandidate, 'primary' | 'composed' | 'info'> | null = null;
+   633→   633→
+   634→   634→    if (fieldId === 'procesador') {
+   635→   635→      const f = cpuFields(d);
+   636→   636→      if (!f.serie && !f.modelo) continue; // empty row
+   637→   637→      const primary = [f.serie, f.modelo].filter(Boolean).join(' — ') || '(sin serie)';
+   638→   638→      cand = {
+   639→   639→        primary,
+   640→   640→        composed: composeCpu(d),
+   641→   641→        info: [
+   642→   642→          chip('marca', f.brand),
+   643→   643→          chip('modelo', f.modelo),
+   644→   644→          chip('serie', f.serie),
+   645→   645→          chip('turbo', f.turbo),
+   646→   646→          chip('núcleos', f.cores ? `${f.cores}` : ''),
+   647→   647→          chip('IA', /^true$/i.test(f.ia) ? 'Sí' : /^false$/i.test(f.ia) ? 'No' : ''),
+   648→   648→        ].filter(Boolean) as SpecInfoChip[],
+   649→   649→      };
+   650→   650→    } else if (fieldId === 'memoria') {
+   651→   651→      const f = ramFields(d);
+   652→   652→      if (!f.frecuencia) continue;
+   653→   653→      cand = {
+   654→   654→        primary: `${f.frecuencia} MHz`,
+   655→   655→        composed: composeRam(d, '', ''),
+   656→   656→        capacityOptions: ramCapacityOptions(f.capacidades),
+   657→   657→        info: [chip('frecuencia', `${f.frecuencia} MHz`), chip('tipo', pickFromList(f.tipo, ''))].filter(
+   658→   658→          Boolean
+   659→   659→        ) as SpecInfoChip[],
+   660→   660→      };
+   661→   661→    } else if (fieldId === 'graficos') {
+   662→   662→      const f = gpuFields(d);
+   663→   663→      const primary = composeGpuLabel(d);
+   664→   664→      if (!primary) continue;
+   665→   665→      cand = {
+   666→   666→        primary,
+   667→   667→        composed: composeGpu(d),
+   668→   668→        info: [
+   669→   669→          chip('tipo', f.tipo),
+   670→   670→          chip('marca', f.brand),
+   671→   671→          chip('familia', f.family),
+   672→   672→          chip('serie', f.serie),
+   673→   673→          chip('VRAM', f.vram),
+   674→   674→        ].filter(Boolean) as SpecInfoChip[],
+   675→   675→      };
+   676→   676→    } else if (fieldId === 'almacenamiento') {
+   677→   677→      const f = storageFields(d);
+   678→   678→      const primary = [f.capacidad, pickFromList(f.tipo, '')].filter(Boolean).join(' ');
+   679→   679→      if (!primary) continue;
+   680→   680→      cand = {
+   681→   681→        primary,
+   682→   682→        composed: composeStorage(d, ''),
+   683→   683→        info: [chip('capacidad', f.capacidad), chip('tipo', f.tipo)].filter(
+   684→   684→          Boolean
+   685→   685→        ) as SpecInfoChip[],
+   686→   686→      };
+   687→   687→    } else {
+   688→   688→      // pantalla — the dataset's single value IS the option
+   689→   689→      const valueKeys = Object.keys(d);
+   690→   690→      const value =
+   691→   691→        valueKeys
+   692→   692→          .filter((k) => !/row id/i.test(k))
+   693→   693→          .map((k) => String(d[k] ?? '').trim())
+   694→   694→          .find((v) => v && !/^n\/a$/i.test(v)) || '';
+   695→   695→      if (!value) continue;
+   696→   696→      cand = {
+   697→   697→        primary: value,
+   698→   698→        composed: value,
+   699→   699→        info: valueKeys
+   700→   700→          .filter((k) => !/row id/i.test(k))
+   701→   701→          .map((k) => chip(k, String(d[k] ?? '')))
+   702→   702→          .filter(Boolean) as SpecInfoChip[],
+   703→   703→      };
+   704→   704→    }
+   705→   705→
+   706→   706→    if (!cand) continue;
+   707→   707→    const key = `${normText(cand.primary)}|${normText(cand.composed)}`;
+   708→   708→    if (seen.has(key)) continue;
+   709→   709→    seen.add(key);
+   710→   710→    out.push({
+   711→   711→      specId: row.id,
+   712→   712→      category: row.category,
+   713→   713→      datasetKey: row.datasetKey,
+   714→   714→      ...cand,
+   715→   715→      score: 0,
+   716→   716→      imagen: imagenOf(row.data),
+   717→   717→    });
+   718→   718→    if (out.length >= limit) break;
+   719→   719→  }
+   720→   720→
+   721→   721→  return out;
+   722→   722→}
+   723→   723→
+   724→   724→/**
+   725→   725→ * Parse a memoria value ("8 GB DDR4-3200", "16GB 3200 MHz", "16 GB DDR4 3200")
+   726→   726→ * into capacity + frequency + memory-type hint. The type is only a hint —
+   727→   727→ * the canonical type comes from the global RAM row of the matched frequency.
+   728→   728→ */
+   729→   729→export function parseMemoriaKey(value: string): {
+   730→   730→  capacidad: string;
+   731→   731→  frecuencia: string;
+   732→   732→  tipo: string;
+   733→   733→} {
+   734→   734→  const capMatch = value.match(/\d+\s?(GB|TB)/i);
+   735→   735→  // Search the frequency OUTSIDE the capacity ("128 GB" must not read as
+   736→   736→  // 128 MHz): the remainder after the capacity token is scanned first.
+   737→   737→  const rest = capMatch
+   738→   738→    ? value.slice((capMatch.index ?? 0) + capMatch[0].length)
+   739→   739→    : value;
+   740→   740→  const ntext = normText(rest);
+   741→   741→  const withUnit = ntext.match(/\b(\d{3,5})\s?(?:mhz|mts|mt)\b/);
+   742→   742→  const freqMatch = withUnit || ntext.match(/\b(\d{3,5})\b/);
+   743→   743→  let frecuencia = freqMatch ? freqMatch[1] : '';
+   744→   744→  if (frecuencia) {
+   745→   745→    const n = parseInt(frecuencia, 10);
+   746→   746→    // Plausible DDR/LPDDR clock range (MHz)
+   747→   747→    if (!Number.isFinite(n) || n < 200 || n > 10000) frecuencia = '';
+   748→   748→  }
+   749→   749→  const tipoMatch = value.match(/\b(lpddr\d+|ddr\d+|sdram|dram)\b/i);
+   750→   750→  return {
+   751→   751→    capacidad: capMatch ? capMatch[0].toUpperCase().replace(/\s+/g, ' ') : '',
+   752→   752→    frecuencia,
+   753→   753→    tipo: tipoMatch ? tipoMatch[1].toUpperCase() : '',
+   754→   754→  };
+   755→   755→}
+   756→   756→

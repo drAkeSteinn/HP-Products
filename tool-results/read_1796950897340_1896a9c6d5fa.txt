@@ -1,0 +1,857 @@
+     1→'use client';
+     2→
+     3→import { useCallback, useEffect, useState } from 'react';
+     4→import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+     5→import {
+     6→  Command,
+     7→  CommandEmpty,
+     8→  CommandGroup,
+     9→  CommandInput,
+    10→  CommandItem,
+    11→  CommandList,
+    12→} from '@/components/ui/command';
+    13→import {
+    14→  Select,
+    15→  SelectContent,
+    16→  SelectItem,
+    17→  SelectTrigger,
+    18→  SelectValue,
+    19→} from '@/components/ui/select';
+    20→import { Badge } from '@/components/ui/badge';
+    21→import { Button } from '@/components/ui/button';
+    22→import { apiFetch } from '@/lib/api';
+    23→import { cn } from '@/lib/utils';
+    24→import { fieldColor } from '@/lib/field-colors';
+    25→import { HintTooltip } from '@/components/hint-tooltip';
+    26→import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+    27→import {
+    28→  AUTO_APPLY_THRESHOLD,
+    29→  SCREEN_COMPONENTS,
+    30→  composePantalla,
+    31→  parseMemoriaKey,
+    32→  parseScreenComponents,
+    33→  type MatchableFieldId,
+    34→  type ScreenComponentId,
+    35→  type ScreenComponents,
+    36→  type SpecCandidate,
+    37→  type SpecInfoChip,
+    38→} from '@/lib/spec-match';
+    39→import {
+    40→  Check,
+    41→  ChevronsUpDown,
+    42→  Database,
+    43→  Loader2,
+    44→  Search,
+    45→  TriangleAlert,
+    46→  X,
+    47→} from 'lucide-react';
+    48→
+    49→/** Reference stored in the product `_specsRef` metadata when a value is standardized. */
+    50→export interface SpecFieldRef {
+    51→  category: string;
+    52→  datasetKey?: string;
+    53→  specId?: string;
+    54→  primary?: string;
+    55→  composed?: string;
+    56→  parts?: { label: string; specId: string; value: string }[];
+    57→}
+    58→
+    59→type CatStatus = 'idle' | 'matched' | 'manual' | 'review' | 'none';
+    60→
+    61→interface CatState {
+    62→  query: string;
+    63→  results: SpecCandidate[];
+    64→  selected: SpecCandidate | null;
+    65→  loading: boolean;
+    66→  status: CatStatus;
+    67→  capacity: string;
+    68→  capacityOptions: string[];
+    69→}
+    70→
+    71→interface ScreenCompState {
+    72→  query: string;
+    73→  results: SpecCandidate[];
+    74→  selected: SpecCandidate | null;
+    75→  loading: boolean;
+    76→}
+    77→
+    78→const CATEGORIES: { id: MatchableFieldId; label: string; placeholder: string; hint: string }[] = [
+    79→  {
+    80→    id: 'procesador',
+    81→    label: 'Procesador — serie',
+    82→    placeholder: 'Ej: 1340P, i5, Ryzen 5…',
+    83→    hint: 'Escribe solo la serie (ej: 1340P). Marca, modelo, núcleos y velocidad se completan en automático desde la BD global.',
+    84→  },
+    85→  {
+    86→    id: 'memoria',
+    87→    label: 'Memoria RAM — frecuencia',
+    88→    placeholder: 'Ej: 3200, 4800…',
+    89→    hint: 'Capacidad + frecuencia (ej: "16 GB 3200"). El tipo (DDR4, LPDDR5…) se valida desde la BD global con la frecuencia.',
+    90→  },
+    91→  {
+    92→    id: 'graficos',
+    93→    label: 'Gráficos — serie y VRAM',
+    94→    placeholder: 'Ej: RTX 3050, Iris Xe…',
+    95→    hint: 'Serie del gráfico + VRAM (ej: "RTX 3050 4 GB"). Marca, familia y tipo se completan desde la BD global.',
+    96→  },
+    97→  {
+    98→    id: 'almacenamiento',
+    99→    label: 'Almacenamiento — tipo y capacidad',
+   100→    placeholder: 'Ej: 512 GB SSD…',
+   101→    hint: 'Tipo + capacidad (ej: "512 GB SSD"). Se estandariza contra las filas de Storage de la BD global.',
+   102→  },
+   103→];
+   104→
+   105→function initCats(): Record<MatchableFieldId, CatState> {
+   106→  const empty: CatState = {
+   107→    query: '',
+   108→    results: [],
+   109→    selected: null,
+   110→    loading: false,
+   111→    status: 'idle',
+   112→    capacity: '',
+   113→    capacityOptions: [],
+   114→  };
+   115→  return { procesador: { ...empty }, memoria: { ...empty }, graficos: { ...empty }, almacenamiento: { ...empty }, pantalla: { ...empty } };
+   116→}
+   117→
+   118→function initScreenComps(): Record<ScreenComponentId, ScreenCompState> {
+   119→  const empty: ScreenCompState = { query: '', results: [], selected: null, loading: false };
+   120→  return { tamano: { ...empty }, resolucion: { ...empty }, refresco: { ...empty }, nits: { ...empty }, tipo: { ...empty } };
+   121→}
+   122→
+   123→/** Module-level debounce (avoids refs entirely). */
+   124→const searchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+   125→function debouncedSearch(key: string, fn: () => Promise<void>, ms = 280) {
+   126→  const prev = searchTimers.get(key);
+   127→  if (prev) clearTimeout(prev);
+   128→  searchTimers.set(key, setTimeout(fn, ms));
+   129→}
+   130→
+   131→interface SpecsMatcherProps {
+   132→  /** Extracted/current raw values per field — used as the auto-match input. */
+   133→  seed: Record<string, string>;
+   134→  /** Bump to re-run the auto-match against the specs DB. */
+   135→  seedKey: number;
+   136→  /** Called whenever a standardized value should replace the field value. */
+   137→  onApply: (fieldId: MatchableFieldId, composed: string, ref: SpecFieldRef | null) => void;
+   138→  /** Required fields (per the global-sync rule) that are still empty — highlighted amber. */
+   139→  missingIds?: Set<string>;
+   140→}
+   141→
+   142→export function SpecsMatcher({ seed, seedKey, onApply, missingIds }: SpecsMatcherProps) {
+   143→  const missing = (id: string) => missingIds?.has(id) ?? false;
+   144→  const [cats, setCats] = useState<Record<MatchableFieldId, CatState>>(initCats);
+   145→  const [screenComps, setScreenComps] = useState<Record<ScreenComponentId, ScreenCompState>>(initScreenComps);
+   146→  const [screenVals, setScreenVals] = useState<ScreenComponents>({});
+   147→  const [screenStatus, setScreenStatus] = useState<CatStatus>('idle');
+   148→  const patchCat = useCallback((id: MatchableFieldId, patch: Partial<CatState>) => {
+   149→    setCats((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+   150→  }, []);
+   151→
+   152→  const runSearch = useCallback(
+   153→    async (fieldId: MatchableFieldId, q: string, screen?: ScreenComponentId): Promise<SpecCandidate[]> => {
+   154→      // Empty query → BROWSE mode: the server returns ALL available values of
+   155→      // the category/dataset, so a field with nothing extracted can still
+   156→      // offer the full dropdown (e.g. screen refresh rates).
+   157→      const params = new URLSearchParams({ category: fieldId });
+   158→      if (q?.trim()) {
+   159→        params.set('q', q);
+   160→        params.set('limit', '14');
+   161→      } else {
+   162→        params.set('browse', '1');
+   163→        params.set('limit', '200');
+   164→      }
+   165→      if (screen) params.set('screen', screen);
+   166→      try {
+   167→        const data = await apiFetch<{ success: boolean; results: SpecCandidate[] }>(
+   168→          `/api/specs/search?${params.toString()}`
+   169→        );
+   170→        return data.results || [];
+   171→      } catch {
+   172→        return [];
+   173→      }
+   174→    },
+   175→    []
+   176→  );
+   177→
+   178→  // ─── Auto-match helpers ────────────────────────────────────────────────────
+   179→
+   180→  const applyRefFor = (cand: SpecCandidate): SpecFieldRef => ({
+   181→    category: cand.category,
+   182→    datasetKey: cand.datasetKey,
+   183→    specId: cand.specId,
+   184→    primary: cand.primary,
+   185→    composed: cand.composed,
+   186→  });
+   187→
+   188→  const autoMatchSimple = useCallback(
+   189→    async (fieldId: MatchableFieldId, value: string) => {
+   190→      if (!value?.trim()) {
+   191→        // Nothing extracted → load the available options so the dropdown is
+   192→        // ready to pick a value from the specs DB.
+   193→        const options = await runSearch(fieldId, '');
+   194→        patchCat(fieldId, { status: 'idle', results: options, selected: null, query: '' });
+   195→        return;
+   196→      }
+   197→      patchCat(fieldId, { loading: true, query: value });
+   198→      const results = await runSearch(fieldId, value);
+   199→      const top = results[0];
+   200→      if (top && top.score >= AUTO_APPLY_THRESHOLD) {
+   201→        patchCat(fieldId, {
+   202→          loading: false,
+   203→          results,
+   204→          selected: top,
+   205→          status: 'matched',
+   206→          query: top.primary,
+   207→        });
+   208→        onApply(fieldId, top.composed, applyRefFor(top));
+   209→      } else if (results.length) {
+   210→        // Partial similarity: preselect the top result in the dropdown and
+   211→        // apply it, flagged for review (the user can swap or clear it).
+   212→        patchCat(fieldId, {
+   213→          loading: false,
+   214→          results,
+   215→          selected: top,
+   216→          status: 'review',
+   217→          query: top.primary,
+   218→        });
+   219→        onApply(fieldId, top.composed, applyRefFor(top));
+   220→      } else {
+   221→        patchCat(fieldId, { loading: false, results: [], selected: null, status: 'none' });
+   222→      }
+   223→    },
+   224→    [patchCat, runSearch, onApply]
+   225→  );
+   226→
+   227→  const autoMatchRam = useCallback(
+   228→    async (value: string) => {
+   229→      if (!value?.trim()) {
+   230→        // Nothing extracted → available RAM frequencies ready in the dropdown
+   231→        const options = await runSearch('memoria', '');
+   232→        patchCat('memoria', { status: 'idle', results: options, selected: null, query: '' });
+   233→        return;
+   234→      }
+   235→      // Frequency identifies the RAM row; the extracted type (DDR4/LPDDR5…)
+   236→      // only helps pick the right entry when one frequency has several types.
+   237→      const { capacidad, frecuencia, tipo } = parseMemoriaKey(value);
+   238→      const query = [frecuencia, tipo].filter(Boolean).join(' ') || value;
+   239→      patchCat('memoria', { loading: true, query });
+   240→      const results = await runSearch('memoria', query);
+   241→      const top = results[0];
+   242→      if (top && top.score >= AUTO_APPLY_THRESHOLD) {
+   243→        const options = top.capacityOptions ?? [];
+   244→        const cap = capacidad && options.includes(capacidad) ? capacidad : options[0] || '';
+   245→        patchCat('memoria', {
+   246→          loading: false,
+   247→          results,
+   248→          selected: top,
+   249→          status: 'matched',
+   250→          query: top.primary,
+   251→          capacityOptions: options,
+   252→          capacity: cap,
+   253→        });
+   254→        onApply('memoria', [cap, top.composed].filter(Boolean).join(' '), applyRefFor(top));
+   255→      } else if (results.length) {
+   256→        // Partial similarity on the frequency → preselect the top RAM row
+   257→        // (amber review) instead of leaving the dropdown empty.
+   258→        const options = top.capacityOptions ?? [];
+   259→        const cap = capacidad && options.includes(capacidad) ? capacidad : options[0] || '';
+   260→        patchCat('memoria', {
+   261→          loading: false,
+   262→          results,
+   263→          selected: top,
+   264→          status: 'review',
+   265→          query: top.primary,
+   266→          capacityOptions: options,
+   267→          capacity: cap,
+   268→        });
+   269→        onApply('memoria', [cap, top.composed].filter(Boolean).join(' '), applyRefFor(top));
+   270→      } else {
+   271→        patchCat('memoria', { loading: false, results: [], selected: null, status: 'none', capacity: capacidad });
+   272→      }
+   273→    },
+   274→    [patchCat, runSearch, onApply]
+   275→  );
+   276→
+   277→  const applyScreen = useCallback(
+   278→    (vals: ScreenComponents, parts: SpecFieldRef['parts']) => {
+   279→      const composed = composePantalla(vals);
+   280→      const ref: SpecFieldRef | null = parts?.length ? { category: 'Screens', parts } : null;
+   281→      onApply('pantalla', composed, ref);
+   282→    },
+   283→    [onApply]
+   284→  );
+   285→
+   286→  const autoMatchScreen = useCallback(
+   287→    async (value: string) => {
+   288→      if (!value?.trim()) {
+   289→        setScreenStatus('idle');
+   290→        setScreenVals({});
+   291→        setScreenComps(initScreenComps());
+   292→        return;
+   293→      }
+   294→      const parsed = parseScreenComponents(value);
+   295→      setScreenComps(initScreenComps());
+   296→      setScreenVals({ ...parsed });
+   297→      setScreenStatus('loading');
+   298→
+   299→      const parts: NonNullable<SpecFieldRef['parts']> = [];
+   300→      const finalVals: ScreenComponents = { ...parsed };
+   301→      let anyMatch = false;
+   302→      let anyCandidate = false;
+   303→
+   304→      const comps = SCREEN_COMPONENTS.map((c) => c.id);
+   305→      await Promise.all(
+   306→        comps.map(async (compId) => {
+   307→          const raw = parsed[compId];
+   308→          if (!raw) {
+   309→            // Component not found in the datasheet → preload the available
+   310→            // options (e.g. ALL screen refresh rates) so the user can pick one.
+   311→            const options = await runSearch('pantalla', '', compId);
+   312→            setScreenComps((prev) => ({
+   313→              ...prev,
+   314→              [compId]: { query: '', results: options, selected: null, loading: false },
+   315→            }));
+   316→            return;
+   317→          }
+   318→          const results = await runSearch('pantalla', raw, compId);
+   319→          const top = results[0];
+   320→          if (top && top.score >= AUTO_APPLY_THRESHOLD) {
+   321→            anyMatch = true;
+   322→            finalVals[compId] = top.composed;
+   323→            parts.push({ label: compId, specId: top.specId, value: top.composed });
+   324→            setScreenComps((prev) => ({
+   325→              ...prev,
+   326→              [compId]: { query: raw, results, selected: top, loading: false },
+   327→            }));
+   328→          } else {
+   329→            if (results.length) anyCandidate = true;
+   330→            if (top) {
+   331→              // Partial similarity on this component → preselect it (amber review).
+   332→              finalVals[compId] = top.composed;
+   333→              parts.push({ label: compId, specId: top.specId, value: top.composed });
+   334→            } else {
+   335→              parts.push({ label: compId, specId: '', value: raw });
+   336→            }
+   337→            setScreenComps((prev) => ({
+   338→              ...prev,
+   339→              [compId]: { query: raw, results, selected: top ?? null, loading: false },
+   340→            }));
+   341→          }
+   342→        })
+   343→      );
+   344→
+   345→      setScreenVals(finalVals);
+   346→      setScreenStatus(anyMatch ? 'matched' : anyCandidate ? 'review' : 'none');
+   347→      if (parts.length) {
+   348→        // Canonical order (SCREEN_COMPONENTS) — the searches run in parallel,
+   349→        // so without sorting the parts array would be in network-completion
+   350→        // order, which changes between runs and breaks ref comparisons.
+   351→        const order = new Map(SCREEN_COMPONENTS.map((c, i) => [c.id as string, i]));
+   352→        parts.sort((a, b) => (order.get(a.label) ?? 99) - (order.get(b.label) ?? 99));
+   353→        applyScreen(finalVals, parts);
+   354→      }
+   355→    },
+   356→    [applyScreen, runSearch, onApply]
+   357→  );
+   358→
+   359→  // Re-run auto-match whenever the seed key changes (extraction / product load)
+   360→  useEffect(() => {
+   361→    if (!seedKey) return;
+   362→    let cancelled = false;
+   363→    const s = seed;
+   364→    const run = async () => {
+   365→      if (cancelled) return;
+   366→      await Promise.all([
+   367→        autoMatchSimple('procesador', s.procesador || ''),
+   368→        autoMatchRam(s.memoria || ''),
+   369→        autoMatchSimple('graficos', s.graficos || ''),
+   370→        autoMatchSimple('almacenamiento', s.almacenamiento || ''),
+   371→        autoMatchScreen(s.pantalla || ''),
+   372→      ]);
+   373→    };
+   374→    run();
+   375→    return () => {
+   376→      cancelled = true;
+   377→    };
+   378→  }, [seedKey, seed, autoMatchSimple, autoMatchRam, autoMatchScreen]);
+   379→
+   380→  // ─── Manual pick handlers ──────────────────────────────────────────────────
+   381→
+   382→  const pickCandidate = (fieldId: MatchableFieldId, cand: SpecCandidate) => {
+   383→    if (fieldId === 'pantalla') return; // handled by component pickers
+   384→    const patch: Partial<CatState> = { selected: cand, status: 'manual' };
+   385→    if (fieldId === 'memoria') {
+   386→      const options = cand.capacityOptions ?? [];
+   387→      patch.capacityOptions = options;
+   388→      patch.capacity = cats.memoria.capacity && options.includes(cats.memoria.capacity)
+   389→        ? cats.memoria.capacity
+   390→        : options[0] || '';
+   391→    }
+   392→    patchCat(fieldId, patch);
+   393→    if (fieldId === 'memoria') {
+   394→      const cap = patch.capacity || '';
+   395→      onApply('memoria', [cap, cand.composed].filter(Boolean).join(' '), applyRefFor(cand));
+   396→    } else {
+   397→      onApply(fieldId, cand.composed, applyRefFor(cand));
+   398→    }
+   399→  };
+   400→
+   401→  const changeRamCapacity = (cap: string) => {
+   402→    const sel = cats.memoria.selected;
+   403→    patchCat('memoria', { capacity: cap });
+   404→    if (sel) {
+   405→      onApply('memoria', [cap, sel.composed].filter(Boolean).join(' '), applyRefFor(sel));
+   406→    }
+   407→  };
+   408→
+   409→  const clearCategory = (fieldId: MatchableFieldId) => {
+   410→    const raw = seed[fieldId] || '';
+   411→    if (fieldId === 'pantalla') {
+   412→      setScreenStatus('idle');
+   413→      setScreenVals({});
+   414→      setScreenComps(initScreenComps());
+   415→      onApply('pantalla', raw, null);
+   416→      return;
+   417→    }
+   418→    patchCat(fieldId, { selected: null, status: 'idle', results: [], capacityOptions: [], capacity: '' });
+   419→    onApply(fieldId, raw, null);
+   420→  };
+   421→
+   422→  const pickScreenComp = (compId: ScreenComponentId, cand: SpecCandidate) => {
+   423→    setScreenComps((prev) => ({
+   424→      ...prev,
+   425→      [compId]: { ...prev[compId], selected: cand },
+   426→    }));
+   427→    const nextVals: ScreenComponents = { ...screenVals, [compId]: cand.composed };
+   428→    setScreenVals(nextVals);
+   429→    setScreenStatus('manual');
+   430→    const parts: NonNullable<SpecFieldRef['parts']> = SCREEN_COMPONENTS.filter(
+   431→      (c) => nextVals[c.id]
+   432→    ).map((c) => ({
+   433→      label: c.id,
+   434→      specId: c.id === compId ? cand.specId : screenComps[c.id].selected?.specId || '',
+   435→      value: nextVals[c.id] as string,
+   436→    }));
+   437→    applyScreen(nextVals, parts);
+   438→  };
+   439→
+   440→  // ─── Render helpers ────────────────────────────────────────────────────────
+   441→
+   442→  const statusBadge = (status: CatStatus, loading: boolean) => {
+   443→    if (loading) {
+   444→      return (
+   445→        <Badge variant="outline" className="text-xs gap-1 text-muted-foreground">
+   446→          <Loader2 className="h-3 w-3 animate-spin" /> Buscando…
+   447→        </Badge>
+   448→      );
+   449→    }
+   450→    switch (status) {
+   451→      case 'matched':
+   452→        return (
+   453→          <Badge className="bg-green-100 text-green-800 hover:bg-green-100 text-xs gap-1 border-transparent">
+   454→            <Check className="h-3 w-3" /> Auto BD global
+   455→          </Badge>
+   456→        );
+   457→      case 'manual':
+   458→        return (
+   459→          <Badge className="bg-teal-100 text-teal-800 hover:bg-teal-100 text-xs gap-1 border-transparent">
+   460→            <Check className="h-3 w-3" /> Estandarizado
+   461→          </Badge>
+   462→        );
+   463→      case 'review':
+   464→        return (
+   465→          <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100 text-xs gap-1 border-transparent">
+   466→            <TriangleAlert className="h-3 w-3" /> Parcial — revisar
+   467→          </Badge>
+   468→        );
+   469→      case 'none':
+   470→        return (
+   471→          <Badge variant="outline" className="text-xs gap-1 text-amber-700 border-amber-300 bg-amber-50">
+   472→            <TriangleAlert className="h-3 w-3" /> No está en la BD global
+   473→          </Badge>
+   474→        );
+   475→      default:
+   476→        return null;
+   477→    }
+   478→  };
+   479→
+   480→  const infoCard = (cand: SpecCandidate, finalComposed: string, chipsOverride?: SpecInfoChip[]) => (
+   481→    <div className="rounded-md border bg-muted/30 p-2.5 space-y-1.5">
+   482→      <div className="flex items-center justify-between gap-2">
+   483→        <div className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+   484→          <Database className="h-3.5 w-3.5" /> Ficha global
+   485→        </div>
+   486→        {cand.imagen && (
+   487→           
+   488→          <img
+   489→            src={`/api/specs/image?path=${encodeURIComponent(cand.imagen)}`}
+   490→            alt={`Imagen de ${cand.primary}`}
+   491→            className="h-14 w-14 object-contain rounded-md border bg-white shrink-0"
+   492→            onError={(e) => {
+   493→              (e.target as HTMLImageElement).style.display = 'none';
+   494→            }}
+   495→          />
+   496→        )}
+   497→      </div>
+   498→      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
+   499→        {(chipsOverride ?? cand.info).map((ic) => (
+   500→          <div key={ic.label} className="flex items-baseline justify-between gap-2 text-xs min-w-0">
+   501→            <span className="text-muted-foreground shrink-0">{ic.label}:</span>
+   502→            <span className="font-medium truncate" title={ic.value}>
+   503→              {ic.value}
+   504→            </span>
+   505→          </div>
+   506→        ))}
+   507→      </div>
+   508→      <div className="pt-1 border-t text-xs">
+   509→        <span className="text-muted-foreground">Se guardará: </span>
+   510→        <span className="font-semibold text-foreground">{finalComposed}</span>
+   511→      </div>
+   512→    </div>
+   513→  );
+   514→
+   515→  const combobox = (
+   516→    id: MatchableFieldId,
+   517→    state: CatState,
+   518→    placeholder: string,
+   519→    onPick: (c: SpecCandidate) => void
+   520→  ) => (
+   521→    <Popover
+   522→      modal
+   523→      onOpenChange={(open) => {
+   524→        // Opening with no query and no results → load ALL available options
+   525→        if (open && !state.query && !state.results.length && !state.loading) {
+   526→          patchCat(id, { loading: true });
+   527→          runSearch(id, '').then((results) => patchCat(id, { results, loading: false }));
+   528→        }
+   529→      }}
+   530→    >
+   531→      <PopoverTrigger asChild>
+   532→        <Button
+   533→          variant="outline"
+   534→          role="combobox"
+   535→          aria-label={`Buscar ${id} en la BD global`}
+   536→          className={cn(
+   537→            'w-full justify-between h-10 font-normal text-sm',
+   538→            state.selected && 'border-green-400 bg-green-50/50 dark:bg-green-950/20',
+   539→            !state.selected && missing(id) && 'border-amber-400'
+   540→          )}
+   541→        >
+   542→          <span className="flex items-center gap-1.5 truncate">
+   543→            <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   544→            <span className={cn('truncate', !state.selected && 'text-muted-foreground')}>
+   545→              {state.selected
+   546→                ? state.selected.primary
+   547→                : state.query
+   548→                  ? state.query
+   549→                  : placeholder}
+   550→            </span>
+   551→          </span>
+   552→          <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   553→        </Button>
+   554→      </PopoverTrigger>
+   555→      <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-64 p-0" align="start">
+   556→        <Command shouldFilter={false}>
+   557→          <CommandInput
+   558→            placeholder={placeholder}
+   559→            value={state.query}
+   560→            onValueChange={(v) => {
+   561→              patchCat(id, { query: v, loading: true });
+   562→              debouncedSearch(`cat-${id}`, async () => {
+   563→                const results = await runSearch(id, v);
+   564→                patchCat(id, { results, loading: false });
+   565→              });
+   566→            }}
+   567→          />
+   568→          <CommandList className="max-h-60 custom-scrollbar">
+   569→            <CommandEmpty>
+   570→              {state.loading ? (
+   571→                <span className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground">
+   572→                  <Loader2 className="h-3 w-3 animate-spin" /> Buscando en la BD global…
+   573→                </span>
+   574→              ) : (
+   575→                <span className="py-3 text-xs text-muted-foreground">Sin resultados en la BD global</span>
+   576→              )}
+   577→            </CommandEmpty>
+   578→            <CommandGroup>
+   579→              {state.results.map((c) => (
+   580→                <CommandItem key={c.specId} value={c.specId} onSelect={() => onPick(c)}>
+   581→                  <Check
+   582→                    className={cn(
+   583→                      'mr-1 h-3.5 w-3.5 shrink-0',
+   584→                      state.selected?.specId === c.specId ? 'opacity-100' : 'opacity-0'
+   585→                    )}
+   586→                  />
+   587→                  <div className="flex flex-col min-w-0">
+   588→                    <span className="text-sm font-medium truncate">{c.primary}</span>
+   589→                    <span className="text-xs text-muted-foreground truncate">{c.composed}</span>
+   590→                  </div>
+   591→                </CommandItem>
+   592→              ))}
+   593→            </CommandGroup>
+   594→          </CommandList>
+   595→        </Command>
+   596→      </PopoverContent>
+   597→    </Popover>
+   598→  );
+   599→
+   600→  const clearBtn = (fieldId: MatchableFieldId, visible: boolean) =>
+   601→    visible ? (
+   602→      <Tooltip>
+   603→        <TooltipTrigger asChild>
+   604→          <Button
+   605→            variant="ghost"
+   606→            size="icon"
+   607→            className="h-8 w-8 shrink-0"
+   608→            aria-label="Quitar estandarización"
+   609→            onClick={() => clearCategory(fieldId)}
+   610→          >
+   611→            <X className="h-3.5 w-3.5" />
+   612→          </Button>
+   613→        </TooltipTrigger>
+   614→        <TooltipContent className="max-w-[240px] text-xs">
+   615→          Quitar la estandarización y volver al valor extraído de la ficha
+   616→        </TooltipContent>
+   617→      </Tooltip>
+   618→    ) : null;
+   619→
+   620→  const screenCompCombobox = (compId: ScreenComponentId, label: string, placeholder: string) => {
+   621→    const st = screenComps[compId];
+   622→    const patchComp = (patch: Partial<ScreenCompState>) =>
+   623→      setScreenComps((prev) => ({ ...prev, [compId]: { ...prev[compId], ...patch } }));
+   624→    return (
+   625→      <div key={compId} className="space-y-1">
+   626→        <span className="text-xs text-muted-foreground">{label}</span>
+   627→        <Popover
+   628→          modal
+   629→          onOpenChange={(open) => {
+   630→            // Opening empty → load ALL available values of this dataset
+   631→            if (open && !st.query && !st.results.length && !st.loading) {
+   632→              patchComp({ loading: true });
+   633→              runSearch('pantalla', '', compId).then((results) => patchComp({ results, loading: false }));
+   634→            }
+   635→          }}
+   636→        >
+   637→          <PopoverTrigger asChild>
+   638→            <Button
+   639→              variant="outline"
+   640→              role="combobox"
+   641→              aria-label={`Buscar ${label} en la BD global`}
+   642→              className={cn(
+   643→                'w-full justify-between h-10 font-normal text-sm px-3',
+   644→                st.selected && 'border-green-400 bg-green-50/50 dark:bg-green-950/20',
+   645→                !st.selected && !screenVals[compId] && missing('pantalla') && 'border-amber-400'
+   646→              )}
+   647→            >
+   648→              <span className="truncate">
+   649→                {st.selected
+   650→                  ? st.selected.primary
+   651→                  : screenVals[compId]
+   652→                    ? String(screenVals[compId])
+   653→                    : placeholder}
+   654→              </span>
+   655→              <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   656→            </Button>
+   657→          </PopoverTrigger>
+   658→          <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-48 p-0" align="start">
+   659→            <Command shouldFilter={false}>
+   660→              <CommandInput
+   661→                placeholder={placeholder}
+   662→                value={st.query}
+   663→                onValueChange={(v) => {
+   664→                  patchComp({ query: v, loading: true });
+   665→                  debouncedSearch(`screen-${compId}`, async () => {
+   666→                    const results = await runSearch('pantalla', v, compId);
+   667→                    patchComp({ results, loading: false });
+   668→                  });
+   669→                }}
+   670→              />
+   671→              <CommandList className="max-h-52 custom-scrollbar">
+   672→                <CommandEmpty>
+   673→                  {st.loading ? 'Buscando…' : 'Sin resultados'}
+   674→                </CommandEmpty>
+   675→                <CommandGroup>
+   676→                  {st.results.map((c) => (
+   677→                    <CommandItem key={c.specId} value={c.specId} onSelect={() => pickScreenComp(compId, c)}>
+   678→                      <Check
+   679→                        className={cn(
+   680→                          'mr-1 h-3.5 w-3.5 shrink-0',
+   681→                          st.selected?.specId === c.specId ? 'opacity-100' : 'opacity-0'
+   682→                        )}
+   683→                      />
+   684→                      <span className="text-xs truncate">{c.primary}</span>
+   685→                    </CommandItem>
+   686→                  ))}
+   687→                </CommandGroup>
+   688→              </CommandList>
+   689→            </Command>
+   690→          </PopoverContent>
+   691→        </Popover>
+   692→      </div>
+   693→    );
+   694→  };
+   695→
+   696→  return (
+   697→    <div className="rounded-lg border">
+   698→      <div className="flex items-center justify-between px-4 py-2.5 border-b bg-muted/40">
+   699→        <span className="text-sm font-semibold flex items-center gap-1.5">
+   700→          <Database className="h-4 w-4 text-hp-blue" />
+   701→          Componentes — BD global
+   702→          <HintTooltip
+   703→            text="Cada componente se busca en la BD global: verde = coincidencia exacta, amarillo = parcial (revisar), gris = no está en la BD y se conserva el valor extraído."
+   704→            label="Ayuda de Componentes"
+   705→          />
+   706→        </span>
+   707→        <span className="text-xs text-muted-foreground hidden sm:block">
+   708→          Estandarizados en automático al extraer
+   709→        </span>
+   710→      </div>
+   711→      <div className="p-4 space-y-4 max-h-[420px] overflow-y-auto custom-scrollbar">
+   712→        {/* Legend — how each state is signaled */}
+   713→        <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground border-b pb-2.5">
+   714→          <span className="flex items-center gap-1.5">
+   715→            <span className="w-2 h-2 rounded-full bg-green-500 shrink-0" /> Coincidencia exacta (auto)
+   716→          </span>
+   717→          <span className="flex items-center gap-1.5">
+   718→            <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" /> Parcial — revisa el dropdown
+   719→          </span>
+   720→          <span className="flex items-center gap-1.5">
+   721→            <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" /> No está en la BD global — se conserva el valor extraído
+   722→          </span>
+   723→        </div>
+   724→
+   725→        {CATEGORIES.map((cat) => {
+   726→          const st = cats[cat.id];
+   727→          const color = fieldColor(cat.id);
+   728→          const ramFinal =
+   729→            cat.id === 'memoria' && st.selected
+   730→              ? [st.capacity, st.selected.composed].filter(Boolean).join(' ')
+   731→              : st.selected?.composed || '';
+   732→          return (
+   733→            <div key={cat.id} className="space-y-2">
+   734→              <div className="flex items-center gap-2 flex-wrap">
+   735→                <span
+   736→                  className="w-2.5 h-2.5 rounded-full shrink-0"
+   737→                  style={{ backgroundColor: color }}
+   738→                />
+   739→                <span className={cn('text-sm font-semibold', missing(cat.id) && 'text-amber-600')}>
+   740→                  {cat.label}
+   741→                </span>
+   742→                <span className="text-red-500" aria-hidden="true">*</span>
+   743→                <HintTooltip text={cat.hint} label={`Ayuda de ${cat.label}`} />
+   744→                {statusBadge(st.status, st.loading)}
+   745→                <span className="ml-auto">{clearBtn(cat.id, !!st.selected)}</span>
+   746→              </div>
+   747→
+   748→              {combobox(cat.id, st, cat.placeholder, (c) => pickCandidate(cat.id, c))}
+   749→
+   750→              {/* RAM capacity picker (values valid for the selected frequency) */}
+   751→              {cat.id === 'memoria' && st.selected && st.capacityOptions.length > 0 && (
+   752→                <div className="flex items-center gap-2">
+   753→                  <span className="text-xs text-muted-foreground shrink-0">Capacidad:</span>
+   754→                  <Select
+   755→                    value={st.capacity}
+   756→                    onValueChange={(v) => changeRamCapacity(v)}
+   757→                  >
+   758→                    <SelectTrigger className="h-10 text-sm flex-1">
+   759→                      <SelectValue placeholder="Selecciona capacidad" />
+   760→                    </SelectTrigger>
+   761→                    <SelectContent className="max-h-56">
+   762→                      {st.capacityOptions.map((o) => (
+   763→                        <SelectItem key={o} value={o} className="text-sm">
+   764→                          {o}
+   765→                        </SelectItem>
+   766→                      ))}
+   767→                    </SelectContent>
+   768→                  </Select>
+   769→                </div>
+   770→              )}
+   771→
+   772→              {st.status === 'review' && (
+   773→                <p className="text-xs leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+   774→                  Coincidencia <strong>parcial</strong> en la BD global — se preseleccionó la más parecida. Ábrela para elegir otra o quítala si ninguna corresponde.
+   775→                </p>
+   776→              )}
+   777→
+   778→              {st.status === 'none' && (
+   779→                <div className="text-xs leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 flex gap-1.5">
+   780→                  <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+   781→                  <span>
+   782→                    <strong>No está en la BD global.</strong> Limpia el buscador para ver todas las opciones
+   783→                    disponibles y elegir una, o conserva el dato extraído tal cual
+   784→                    {st.query ? `: "${st.query}"` : ''}.
+   785→                  </span>
+   786→                </div>
+   787→              )}
+   788→
+   789→              {st.selected &&
+   790→                (cat.id === 'memoria'
+   791→                  ? infoCard(
+   792→                      st.selected,
+   793→                      ramFinal,
+   794→                      // Ficha global de memoria: SOLO capacidad/frecuencia/tipo encontrados
+   795→                      [
+   796→                        ...(st.capacity ? [{ label: 'Capacidad', value: st.capacity }] : []),
+   797→                        ...st.selected.info,
+   798→                      ] as SpecInfoChip[]
+   799→                    )
+   800→                  : infoCard(st.selected, st.selected.composed))}
+   801→            </div>
+   802→          );
+   803→        })}
+   804→
+   805→        {/* Pantalla — 5 component datasets */}
+   806→        <div className="space-y-2">
+   807→          <div className="flex items-center gap-2 flex-wrap">
+   808→            <span
+   809→              className="w-2.5 h-2.5 rounded-full shrink-0"
+   810→              style={{ backgroundColor: fieldColor('pantalla') }}
+   811→            />
+   812→            <span className={cn('text-sm font-semibold', missing('pantalla') && 'text-amber-600')}>
+   813→              Pantalla — componentes
+   814→            </span>
+   815→            <span className="text-red-500" aria-hidden="true">*</span>
+   816→            <HintTooltip
+   817→              text="Arma la pantalla pieza por pieza: pulgadas, resolución, refresco, brillo y tipo de panel se buscan en la BD global."
+   818→              label="Ayuda de Pantalla"
+   819→            />
+   820→            {statusBadge(screenStatus, screenStatus === 'loading')}
+   821→            <span className="ml-auto">
+   822→              {clearBtn('pantalla', Object.keys(screenVals).length > 0)}
+   823→            </span>
+   824→          </div>
+   825→          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+   826→            {screenCompCombobox('tamano', 'Pulgadas', '15.6…')}
+   827→            {screenCompCombobox('resolucion', 'Resolución', '1920×1080…')}
+   828→            {screenCompCombobox('refresco', 'Refresco', '60Hz…')}
+   829→            {screenCompCombobox('nits', 'Brillo', '250 nits…')}
+   830→            {screenCompCombobox('tipo', 'Tipo panel', 'IPS…')}
+   831→          </div>
+   832→          {screenStatus === 'review' && (
+   833→            <p className="text-xs leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+   834→              Algunos componentes coinciden solo <strong>parcialmente</strong> — revisa las selecciones preseleccionadas.
+   835→            </p>
+   836→          )}
+   837→          {screenStatus === 'none' && (
+   838→            <div className="text-xs leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 flex gap-1.5">
+   839→              <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+   840→              <span>
+   841→                <strong>No está en la BD global.</strong> Limpia el buscador de cualquier componente para ver
+   842→                todas las opciones disponibles y elegir una (ej. el refresco de pantalla).
+   843→              </span>
+   844→            </div>
+   845→          )}
+   846→          {Object.values(screenVals).some(Boolean) && (
+   847→            <div className="pt-1 border-t text-xs">
+   848→              <span className="text-muted-foreground">Se guardará: </span>
+   849→              <span className="font-semibold text-foreground">{composePantalla(screenVals)}</span>
+   850→            </div>
+   851→          )}
+   852→        </div>
+   853→      </div>
+   854→    </div>
+   855→  );
+   856→}
+   857→

@@ -1,0 +1,1397 @@
+     1→'use client';
+     2→
+     3→import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+     4→import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+     5→import {
+     6→  Command,
+     7→  CommandEmpty,
+     8→  CommandGroup,
+     9→  CommandInput,
+    10→  CommandItem,
+    11→  CommandList,
+    12→} from '@/components/ui/command';
+    13→import {
+    14→  Select,
+    15→  SelectContent,
+    16→  SelectItem,
+    17→  SelectTrigger,
+    18→  SelectValue,
+    19→} from '@/components/ui/select';
+    20→import { Badge } from '@/components/ui/badge';
+    21→import { Button } from '@/components/ui/button';
+    22→import { apiFetch } from '@/lib/api';
+    23→import { cn } from '@/lib/utils';
+    24→import { fieldColor } from '@/lib/field-colors';
+    25→import { HintTooltip } from '@/components/hint-tooltip';
+    26→import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+    27→import {
+    28→  AUTO_APPLY_THRESHOLD,
+    29→  SCREEN_COMPONENTS,
+    30→  browseOptions,
+    31→  composePantalla,
+    32→  friendlyRamType,
+    33→  gpuTipoOf,
+    34→  matchTypeOption,
+    35→  normText,
+    36→  parseMemoriaKey,
+    37→  parseScreenComponents,
+    38→  ramFields,
+    39→  ramFrequencyOptions,
+    40→  ramTypeOptions,
+    41→  searchSpecs,
+    42→  sortCapacities,
+    43→  storageCapacityOptions,
+    44→  storageFields,
+    45→  storageTypeOptions,
+    46→  type MatchableFieldId,
+    47→  type ScreenComponentId,
+    48→  type ScreenComponents,
+    49→  type SpecCandidate,
+    50→  type SpecInfoChip,
+    51→  type SpecRowInput,
+    52→} from '@/lib/spec-match';
+    53→import {
+    54→  Boxes,
+    55→  Check,
+    56→  CheckCircle2,
+    57→  ChevronsUpDown,
+    58→  Loader2,
+    59→  Search,
+    60→  TriangleAlert,
+    61→  X,
+    62→} from 'lucide-react';
+    63→
+    64→/** Reference stored in the product `_specsRef` metadata when a value is standardized. */
+    65→export interface SpecFieldRef {
+    66→  category: string;
+    67→  datasetKey?: string;
+    68→  specId?: string;
+    69→  primary?: string;
+    70→  composed?: string;
+    71→  parts?: { label: string; specId: string; value: string }[];
+    72→}
+    73→
+    74→type CatStatus = 'idle' | 'matched' | 'manual' | 'review' | 'none';
+    75→
+    76→/** Raw spec row as delivered by /api/specs/cascade. */
+    77→interface RawRow {
+    78→  id: string;
+    79→  category: string;
+    80→  datasetKey: string;
+    81→  data: Record<string, unknown>;
+    82→}
+    83→
+    84→interface CpuState {
+    85→  query: string;
+    86→  results: SpecCandidate[];
+    87→  selected: SpecCandidate | null;
+    88→  loading: boolean;
+    89→  status: CatStatus;
+    90→}
+    91→
+    92→/** RAM cascade: Tipo → Frecuencia → Capacidad. */
+    93→interface RamState {
+    94→  tipo: string;
+    95→  frecuencia: string;
+    96→  capacidad: string;
+    97→  status: CatStatus;
+    98→}
+    99→
+   100→/** Storage cascade: Tipo → Capacidad. */
+   101→interface StorageState {
+   102→  tipo: string;
+   103→  capacidad: string;
+   104→  status: CatStatus;
+   105→}
+   106→
+   107→/** GPU cascade: Dedicada/Integrada → modelo. */
+   108→interface GpuState {
+   109→  tipo: string;
+   110→  query: string;
+   111→  selected: SpecCandidate | null;
+   112→  status: CatStatus;
+   113→}
+   114→
+   115→interface ScreenCompState {
+   116→  query: string;
+   117→  results: SpecCandidate[];
+   118→  selected: SpecCandidate | null;
+   119→  loading: boolean;
+   120→}
+   121→
+   122→const CPU_META = {
+   123→  label: 'Procesador — serie',
+   124→  placeholder: 'Ej: 1340P, i5, Ryzen 5…',
+   125→  hint: 'Escribe solo la serie (ej: 1340P). Marca, modelo, núcleos y velocidad se completan en automático.',
+   126→};
+   127→
+   128→function initCpu(): CpuState {
+   129→  return { query: '', results: [], selected: null, loading: false, status: 'idle' };
+   130→}
+   131→function initRam(): RamState {
+   132→  return { tipo: '', frecuencia: '', capacidad: '', status: 'idle' };
+   133→}
+   134→function initStorage(): StorageState {
+   135→  return { tipo: '', capacidad: '', status: 'idle' };
+   136→}
+   137→function initGpu(): GpuState {
+   138→  return { tipo: '', query: '', selected: null, status: 'idle' };
+   139→}
+   140→function initScreenComps(): Record<ScreenComponentId, ScreenCompState> {
+   141→  const empty: ScreenCompState = { query: '', results: [], selected: null, loading: false };
+   142→  return { tamano: { ...empty }, resolucion: { ...empty }, refresco: { ...empty }, nits: { ...empty }, tipo: { ...empty } };
+   143→}
+   144→
+   145→/** Module-level debounce (avoids refs entirely). */
+   146→const searchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+   147→function debouncedSearch(key: string, fn: () => Promise<void>, ms = 280) {
+   148→  const prev = searchTimers.get(key);
+   149→  if (prev) clearTimeout(prev);
+   150→  searchTimers.set(key, setTimeout(fn, ms));
+   151→}
+   152→
+   153→interface SpecsMatcherProps {
+   154→  /** Extracted/current raw values per field — used as the auto-match input. */
+   155→  seed: Record<string, string>;
+   156→  /** Bump to re-run the auto-match against the specs DB. */
+   157→  seedKey: number;
+   158→  /** Called whenever a standardized value should replace the field value. */
+   159→  onApply: (fieldId: MatchableFieldId, composed: string, ref: SpecFieldRef | null) => void;
+   160→  /** Required fields (per the sync rule) that are still empty — highlighted amber. */
+   161→  missingIds?: Set<string>;
+   162→  /** Equipment platform (Categoría del paso 1) — filters the screen sizes. */
+   163→  categoria?: string;
+   164→}
+   165→
+   166→export function SpecsMatcher({ seed, seedKey, onApply, missingIds, categoria }: SpecsMatcherProps) {
+   167→  const missing = (id: string) => missingIds?.has(id) ?? false;
+   168→
+   169→  // ─── Raw rows for the cascades (RAM · Storage · GPUs) ──────────────────────
+   170→  const [raw, setRaw] = useState<{ ram: RawRow[]; storage: RawRow[]; gpus: RawRow[] }>({
+   171→    ram: [],
+   172→    storage: [],
+   173→    gpus: [],
+   174→  });
+   175→  const [rawLoading, setRawLoading] = useState(true);
+   176→
+   177→  useEffect(() => {
+   178→    let cancelled = false;
+   179→    apiFetch<{ success: boolean; ram: RawRow[]; storage: RawRow[]; gpus: RawRow[] }>(
+   180→      '/api/specs/cascade'
+   181→    )
+   182→      .then((d) => {
+   183→        if (cancelled) return;
+   184→        setRaw({ ram: d.ram || [], storage: d.storage || [], gpus: d.gpus || [] });
+   185→      })
+   186→      .catch(() => undefined)
+   187→      .finally(() => {
+   188→        if (!cancelled) setRawLoading(false);
+   189→      });
+   190→    return () => {
+   191→      cancelled = true;
+   192→    };
+   193→  }, []);
+   194→
+   195→  // ─── Cascade states ────────────────────────────────────────────────────────
+   196→  const [cpu, setCpu] = useState<CpuState>(initCpu);
+   197→  const [ram, setRam] = useState<RamState>(initRam);
+   198→  const [storage, setStorage] = useState<StorageState>(initStorage);
+   199→  const [gpu, setGpu] = useState<GpuState>(initGpu);
+   200→  const [screenComps, setScreenComps] = useState<Record<ScreenComponentId, ScreenCompState>>(initScreenComps);
+   201→  const [screenVals, setScreenVals] = useState<ScreenComponents>({});
+   202→  const [screenStatus, setScreenStatus] = useState<CatStatus>('idle');
+   203→
+   204→  // ─── Derived cascade options ───────────────────────────────────────────────
+   205→  const ramTipos = useMemo(() => ramTypeOptions(raw.ram), [raw.ram]);
+   206→  const ramFreqs = useMemo(() => ramFrequencyOptions(raw.ram, ram.tipo), [raw.ram, ram.tipo]);
+   207→  const ramCaps = useMemo(() => {
+   208→    const row = ramFreqs.find((f) => f.frecuencia === ram.frecuencia);
+   209→    return row ? sortCapacities(row.capacidades) : [];
+   210→  }, [ramFreqs, ram.frecuencia]);
+   211→
+   212→  const storageTipos = useMemo(() => storageTypeOptions(raw.storage), [raw.storage]);
+   213→  const storageCaps = useMemo(
+   214→    () => storageCapacityOptions(raw.storage, storage.tipo),
+   215→    [raw.storage, storage.tipo]
+   216→  );
+   217→
+   218→  const gpuTipoById = useMemo(() => {
+   219→    const m = new Map<string, string>();
+   220→    for (const r of raw.gpus) m.set(r.id, gpuTipoOf(r));
+   221→    return m;
+   222→  }, [raw.gpus]);
+   223→
+   224→  /** GPU options for the combobox — client-side search over the raw rows. */
+   225→  const gpuList = useMemo(() => {
+   226→    const base = gpu.query.trim()
+   227→      ? searchSpecs('graficos', gpu.query, raw.gpus, { limit: 100 }).results
+   228→      : browseOptions('graficos', raw.gpus, { limit: 200 });
+   229→    const filtered = gpu.tipo ? base.filter((c) => gpuTipoById.get(c.specId) === gpu.tipo) : base;
+   230→    return filtered.slice(0, 14);
+   231→  }, [gpu.query, gpu.tipo, raw.gpus, gpuTipoById]);
+   232→
+   233→  // ─── Search against the specs DB (procesador + pantalla) ───────────────────
+   234→  const runSearch = useCallback(
+   235→    async (
+   236→      fieldId: MatchableFieldId,
+   237→      q: string,
+   238→      screen?: ScreenComponentId,
+   239→      categoriaParam?: string
+   240→    ): Promise<SpecCandidate[]> => {
+   241→      // Empty query → BROWSE mode: all available values of the category/dataset.
+   242→      const params = new URLSearchParams({ category: fieldId });
+   243→      if (q?.trim()) {
+   244→        params.set('q', q);
+   245→        params.set('limit', '14');
+   246→      } else {
+   247→        params.set('browse', '1');
+   248→        params.set('limit', '200');
+   249→      }
+   250→      if (screen) params.set('screen', screen);
+   251→      if (screen === 'tamano' && categoriaParam) params.set('categoria', categoriaParam);
+   252→      try {
+   253→        const data = await apiFetch<{ success: boolean; results: SpecCandidate[] }>(
+   254→          `/api/specs/search?${params.toString()}`
+   255→        );
+   256→        return data.results || [];
+   257→      } catch {
+   258→        return [];
+   259→      }
+   260→    },
+   261→    []
+   262→  );
+   263→
+   264→  // ─── Auto-match helpers ────────────────────────────────────────────────────
+   265→
+   266→  const applyRefFor = useCallback(
+   267→    (cand: SpecCandidate): SpecFieldRef => ({
+   268→      category: cand.category,
+   269→      datasetKey: cand.datasetKey,
+   270→      specId: cand.specId,
+   271→      primary: cand.primary,
+   272→      composed: cand.composed,
+   273→    }),
+   274→    []
+   275→  );
+   276→
+   277→  /** Write the standardized RAM value (only called with the 3 parts resolved). */
+   278→  const applyRamValues = useCallback(
+   279→    (tipo: string, frecuencia: string, capacidad: string) => {
+   280→      const row = ramFrequencyOptions(raw.ram).find((f) => f.frecuencia === frecuencia);
+   281→      const composed = [capacidad, tipo, frecuencia].filter(Boolean).join(' ');
+   282→      const ref: SpecFieldRef | null = row
+   283→        ? {
+   284→            category: 'Ram',
+   285→            datasetKey: row.datasetKey,
+   286→            specId: row.rowId,
+   287→            primary: `${frecuencia} MHz`,
+   288→            composed,
+   289→          }
+   290→        : null;
+   291→      onApply('memoria', composed, ref);
+   292→    },
+   293→    [raw.ram, onApply]
+   294→  );
+   295→
+   296→  /** Write the standardized Storage value (tipo + capacidad resolved). */
+   297→  const applyStorageValues = useCallback(
+   298→    (cap: string, tipo: string) => {
+   299→      const row = raw.storage.find((r) => {
+   300→        const f = storageFields(r.data);
+   301→        return (
+   302→          normText(f.capacidad) === normText(cap) &&
+   303→          String(f.tipo ?? '')
+   304→            .split(',')
+   305→            .map((t) => normText(t.trim()))
+   306→            .includes(normText(tipo))
+   307→        );
+   308→      });
+   309→      const composed = [cap, tipo].filter(Boolean).join(' ');
+   310→      const ref: SpecFieldRef | null = row
+   311→        ? { category: row.category, datasetKey: row.datasetKey, specId: row.id, primary: composed, composed }
+   312→        : null;
+   313→      onApply('almacenamiento', composed, ref);
+   314→    },
+   315→    [raw.storage, onApply]
+   316→  );
+   317→
+   318→  const autoMatchCpu = useCallback(
+   319→    async (value: string) => {
+   320→      if (!value?.trim()) {
+   321→        // Nothing extracted → preload the available options for the dropdown.
+   322→        const options = await runSearch('procesador', '');
+   323→        setCpu({ query: '', results: options, selected: null, loading: false, status: 'idle' });
+   324→        return;
+   325→      }
+   326→      setCpu((prev) => ({ ...prev, loading: true, query: value }));
+   327→      const results = await runSearch('procesador', value);
+   328→      const top = results[0];
+   329→      if (top && top.score >= AUTO_APPLY_THRESHOLD) {
+   330→        setCpu({ query: top.primary, results, selected: top, loading: false, status: 'matched' });
+   331→        onApply('procesador', top.composed, applyRefFor(top));
+   332→      } else if (results.length) {
+   333→        setCpu({ query: top.primary, results, selected: top, loading: false, status: 'review' });
+   334→        onApply('procesador', top.composed, applyRefFor(top));
+   335→      } else {
+   336→        setCpu({ query: value, results: [], selected: null, loading: false, status: 'none' });
+   337→      }
+   338→    },
+   339→    [runSearch, onApply, applyRefFor]
+   340→  );
+   341→
+   342→  /** RAM auto-match: the frequency locates the row; type/capacity come with it. */
+   343→  const autoMatchRam = useCallback(
+   344→    (value: string) => {
+   345→      if (!value?.trim()) {
+   346→        setRam(initRam());
+   347→        return;
+   348→      }
+   349→      const { capacidad, frecuencia, tipo } = parseMemoriaKey(value);
+   350→      const allFreqs = ramFrequencyOptions(raw.ram);
+   351→      const freqRow = frecuencia ? allFreqs.find((f) => f.frecuencia === frecuencia) : undefined;
+   352→      if (freqRow) {
+   353→        const rowData = raw.ram.find((r) => r.id === freqRow.rowId);
+   354→        const rowTipos = rowData
+   355→          ? String(ramFields(rowData.data).tipo ?? '')
+   356→              .split(',')
+   357→              .map((t) => t.trim())
+   358→              .filter(Boolean)
+   359→          : [];
+   360→        const chosenTipo =
+   361→          (tipo && rowTipos.find((t) => normText(t) === normText(tipo))) ||
+   362→          matchTypeOption(rowTipos, tipo) ||
+   363→          rowTipos[0] ||
+   364→          '';
+   365→        const cap =
+   366→          capacidad && freqRow.capacidades.some((c) => normText(c) === normText(capacidad))
+   367→            ? capacidad
+   368→            : '';
+   369→        setRam({
+   370→          tipo: chosenTipo,
+   371→          frecuencia: freqRow.frecuencia,
+   372→          capacidad: cap,
+   373→          status: chosenTipo && cap ? 'matched' : 'review',
+   374→        });
+   375→        if (chosenTipo && cap) applyRamValues(chosenTipo, freqRow.frecuencia, cap);
+   376→        return;
+   377→      }
+   378→      if (tipo) {
+   379→        const tipoOpt = matchTypeOption(ramTipos, tipo);
+   380→        if (tipoOpt) {
+   381→          setRam({ tipo: tipoOpt, frecuencia: '', capacidad: '', status: 'review' });
+   382→          return;
+   383→        }
+   384→      }
+   385→      setRam({ tipo: '', frecuencia: '', capacidad: '', status: 'none' });
+   386→    },
+   387→    [raw.ram, ramTipos, applyRamValues]
+   388→  );
+   389→
+   390→  /** Storage auto-match: "512 GB SSD" → tipo + capacidad. */
+   391→  const autoMatchStorage = useCallback(
+   392→    (value: string) => {
+   393→      if (!value?.trim()) {
+   394→        setStorage(initStorage());
+   395→        return;
+   396→      }
+   397→      const capMatch = value.match(/\d+\s?(GB|TB)/i);
+   398→      const cap = capMatch ? capMatch[0].toUpperCase().replace(/\s+/g, ' ').trim() : '';
+   399→      const rest = capMatch ? value.slice((capMatch.index ?? 0) + capMatch[0].length) : value;
+   400→      const hintMatch = normText(rest).match(/\b(emmc|ssd|hdd|hibrido|hybrid)\b/);
+   401→      const tipoOpt = hintMatch ? matchTypeOption(storageTipos, hintMatch[1]) : '';
+   402→
+   403→      if (tipoOpt && cap) {
+   404→        const rowsOk = raw.storage.some((r) => {
+   405→          const f = storageFields(r.data);
+   406→          return (
+   407→            normText(f.capacidad) === normText(cap) &&
+   408→            String(f.tipo ?? '')
+   409→              .split(',')
+   410→              .map((t) => normText(t.trim()))
+   411→              .includes(normText(tipoOpt))
+   412→          );
+   413→        });
+   414→        if (rowsOk) {
+   415→          setStorage({ tipo: tipoOpt, capacidad: cap, status: 'matched' });
+   416→          applyStorageValues(cap, tipoOpt);
+   417→        } else {
+   418→          setStorage({ tipo: tipoOpt, capacidad: '', status: 'review' });
+   419→        }
+   420→        return;
+   421→      }
+   422→      if (tipoOpt) {
+   423→        setStorage({ tipo: tipoOpt, capacidad: '', status: 'review' });
+   424→        return;
+   425→      }
+   426→      if (cap) {
+   427→        const rowsOk = raw.storage.filter(
+   428→          (r) => normText(storageFields(r.data).capacidad) === normText(cap)
+   429→        );
+   430→        const tipos = [
+   431→          ...new Set(
+   432→            rowsOk.flatMap((r) =>
+   433→              String(storageFields(r.data).tipo ?? '')
+   434→                .split(',')
+   435→                .map((t) => t.trim())
+   436→                .filter(Boolean)
+   437→            )
+   438→          ),
+   439→        ];
+   440→        if (tipos.length === 1) {
+   441→          setStorage({ tipo: tipos[0], capacidad: cap, status: 'matched' });
+   442→          applyStorageValues(cap, tipos[0]);
+   443→          return;
+   444→        }
+   445→        setStorage({ tipo: '', capacidad: '', status: 'review' });
+   446→        return;
+   447→      }
+   448→      setStorage({ tipo: '', capacidad: '', status: 'none' });
+   449→    },
+   450→    [raw.storage, storageTipos, applyStorageValues]
+   451→  );
+   452→
+   453→  /** GPU auto-match: search the rows, then derive dedicada/integrada from the hit. */
+   454→  const autoMatchGpu = useCallback(
+   455→    (value: string) => {
+   456→      if (!value?.trim()) {
+   457→        setGpu(initGpu());
+   458→        return;
+   459→      }
+   460→      const results = searchSpecs('graficos', value, raw.gpus, { limit: 20 }).results;
+   461→      const top = results[0];
+   462→      if (top) {
+   463→        const row = raw.gpus.find((r) => r.id === top.specId);
+   464→        setGpu({
+   465→          tipo: row ? gpuTipoOf(row) : '',
+   466→          query: top.primary,
+   467→          selected: top,
+   468→          status: top.score >= AUTO_APPLY_THRESHOLD ? 'matched' : 'review',
+   469→        });
+   470→        onApply('graficos', top.composed, applyRefFor(top));
+   471→      } else {
+   472→        setGpu({ tipo: '', query: '', selected: null, status: 'none' });
+   473→      }
+   474→    },
+   475→    [raw.gpus, onApply, applyRefFor]
+   476→  );
+   477→
+   478→  const applyScreen = useCallback(
+   479→    (vals: ScreenComponents, parts: SpecFieldRef['parts']) => {
+   480→      const composed = composePantalla(vals);
+   481→      const ref: SpecFieldRef | null = parts?.length ? { category: 'Screens', parts } : null;
+   482→      onApply('pantalla', composed, ref);
+   483→    },
+   484→    [onApply]
+   485→  );
+   486→
+   487→  const autoMatchScreen = useCallback(
+   488→    async (value: string) => {
+   489→      if (!value?.trim()) {
+   490→        setScreenStatus('idle');
+   491→        setScreenVals({});
+   492→        setScreenComps(initScreenComps());
+   493→        return;
+   494→      }
+   495→      const parsed = parseScreenComponents(value);
+   496→      setScreenComps(initScreenComps());
+   497→      setScreenVals({ ...parsed });
+   498→      setScreenStatus('loading');
+   499→
+   500→      const parts: NonNullable<SpecFieldRef['parts']> = [];
+   501→      const finalVals: ScreenComponents = { ...parsed };
+   502→      let anyMatch = false;
+   503→      let anyCandidate = false;
+   504→
+   505→      const comps = SCREEN_COMPONENTS.map((c) => c.id);
+   506→      await Promise.all(
+   507→        comps.map(async (compId) => {
+   508→          const rawVal = parsed[compId];
+   509→          if (!rawVal) {
+   510→            // Component not found in the datasheet → preload the available
+   511→            // options (e.g. ALL screen refresh rates) so the user can pick one.
+   512→            const options = await runSearch('pantalla', '', compId, categoria);
+   513→            setScreenComps((prev) => ({
+   514→              ...prev,
+   515→              [compId]: { query: '', results: options, selected: null, loading: false },
+   516→            }));
+   517→            return;
+   518→          }
+   519→          const results = await runSearch('pantalla', rawVal, compId, categoria);
+   520→          const top = results[0];
+   521→          if (top && top.score >= AUTO_APPLY_THRESHOLD) {
+   522→            anyMatch = true;
+   523→            finalVals[compId] = top.composed;
+   524→            parts.push({ label: compId, specId: top.specId, value: top.composed });
+   525→            setScreenComps((prev) => ({
+   526→              ...prev,
+   527→              [compId]: { query: rawVal, results, selected: top, loading: false },
+   528→            }));
+   529→          } else {
+   530→            if (results.length) anyCandidate = true;
+   531→            if (top) {
+   532→              // Partial similarity on this component → preselect it (amber review).
+   533→              finalVals[compId] = top.composed;
+   534→              parts.push({ label: compId, specId: top.specId, value: top.composed });
+   535→            } else {
+   536→              parts.push({ label: compId, specId: '', value: rawVal });
+   537→            }
+   538→            setScreenComps((prev) => ({
+   539→              ...prev,
+   540→              [compId]: { query: rawVal, results, selected: top ?? null, loading: false },
+   541→            }));
+   542→          }
+   543→        })
+   544→      );
+   545→
+   546→      setScreenVals(finalVals);
+   547→      setScreenStatus(anyMatch ? 'matched' : anyCandidate ? 'review' : 'none');
+   548→      if (parts.length) {
+   549→        // Canonical order (SCREEN_COMPONENTS) — the searches run in parallel,
+   550→        // so without sorting the parts array would be in network-completion
+   551→        // order, which changes between runs and breaks ref comparisons.
+   552→        const order = new Map(SCREEN_COMPONENTS.map((c, i) => [c.id as string, i]));
+   553→        parts.sort((a, b) => (order.get(a.label) ?? 99) - (order.get(b.label) ?? 99));
+   554→        applyScreen(finalVals, parts);
+   555→      }
+   556→    },
+   557→    [applyScreen, runSearch, onApply, categoria]
+   558→  );
+   559→
+   560→  // Re-run auto-match when the seed changes (extraction / product load) and
+   561→  // once the cascade rows are available.
+   562→  useEffect(() => {
+   563→    if (!seedKey || rawLoading) return;
+   564→    let cancelled = false;
+   565→    const s = seed;
+   566→    const run = async () => {
+   567→      if (cancelled) return;
+   568→      await Promise.all([
+   569→        autoMatchCpu(s.procesador || ''),
+   570→        Promise.resolve(autoMatchRam(s.memoria || '')),
+   571→        Promise.resolve(autoMatchStorage(s.almacenamiento || '')),
+   572→        Promise.resolve(autoMatchGpu(s.graficos || '')),
+   573→        autoMatchScreen(s.pantalla || ''),
+   574→      ]);
+   575→    };
+   576→    run();
+   577→    return () => {
+   578→      cancelled = true;
+   579→    };
+   580→  }, [seedKey, rawLoading, seed, autoMatchCpu, autoMatchRam, autoMatchStorage, autoMatchGpu, autoMatchScreen]);
+   581→
+   582→  // ─── Screen sizes filtered by the platform (Categoría del paso 1) ─────────
+   583→  const screenCompsRef = useRef(screenComps);
+   584→  useEffect(() => {
+   585→    screenCompsRef.current = screenComps;
+   586→  }, [screenComps]);
+   587→  const screenValsRef = useRef(screenVals);
+   588→  useEffect(() => {
+   589→    screenValsRef.current = screenVals;
+   590→  }, [screenVals]);
+   591→
+   592→  useEffect(() => {
+   593→    let cancelled = false;
+   594→    runSearch('pantalla', screenCompsRef.current.tamano.query || '', 'tamano', categoria || '').then(
+   595→      (results) => {
+   596→        if (cancelled) return;
+   597→        const cur = screenValsRef.current.tamano;
+   598→        const stillValid = cur
+   599→          ? results.some(
+   600→              (r) => normText(r.composed) === normText(cur) || normText(r.primary) === normText(cur)
+   601→            )
+   602→          : true;
+   603→        setScreenComps((prev) => ({
+   604→          ...prev,
+   605→          tamano: { ...prev.tamano, results, loading: false, selected: stillValid ? prev.tamano.selected : null },
+   606→        }));
+   607→        if (cur && !stillValid) {
+   608→          const nextVals = { ...screenValsRef.current };
+   609→          delete nextVals.tamano;
+   610→          setScreenVals(nextVals);
+   611→          const parts = SCREEN_COMPONENTS.filter((c) => nextVals[c.id]).map((c) => ({
+   612→            label: c.id,
+   613→            specId: screenCompsRef.current[c.id]?.selected?.specId || '',
+   614→            value: nextVals[c.id] as string,
+   615→          }));
+   616→          applyScreen(nextVals, parts);
+   617→        }
+   618→      }
+   619→    );
+   620→    return () => {
+   621→      cancelled = true;
+   622→    };
+   623→  }, [categoria, runSearch, applyScreen]);
+   624→
+   625→  // ─── Manual pick handlers ──────────────────────────────────────────────────
+   626→
+   627→  const pickCpu = (cand: SpecCandidate) => {
+   628→    setCpu((prev) => ({ ...prev, selected: cand, status: 'manual', query: cand.primary }));
+   629→    onApply('procesador', cand.composed, applyRefFor(cand));
+   630→  };
+   631→
+   632→  const handleRamTipo = (t: string) => {
+   633→    const stillValid =
+   634→      ram.frecuencia && ramFrequencyOptions(raw.ram, t).some((f) => f.frecuencia === ram.frecuencia);
+   635→    if (stillValid && ram.capacidad) {
+   636→      setRam({ tipo: t, frecuencia: ram.frecuencia, capacidad: ram.capacidad, status: 'manual' });
+   637→      applyRamValues(t, ram.frecuencia, ram.capacidad);
+   638→    } else {
+   639→      setRam({ tipo: t, frecuencia: '', capacidad: '', status: 'idle' });
+   640→      onApply('memoria', seed.memoria || '', null);
+   641→    }
+   642→  };
+   643→
+   644→  const handleRamFreq = (f: string) => {
+   645→    const row = ramFreqs.find((x) => x.frecuencia === f);
+   646→    const keepCap =
+   647→      !!row && !!ram.capacidad && row.capacidades.some((c) => normText(c) === normText(ram.capacidad));
+   648→    if (keepCap && ram.tipo) {
+   649→      setRam({ ...ram, frecuencia: f, capacidad: ram.capacidad, status: 'manual' });
+   650→      applyRamValues(ram.tipo, f, ram.capacidad);
+   651→    } else {
+   652→      setRam({ ...ram, frecuencia: f, capacidad: '', status: 'idle' });
+   653→      onApply('memoria', seed.memoria || '', null);
+   654→    }
+   655→  };
+   656→
+   657→  const handleRamCap = (c: string) => {
+   658→    setRam({ ...ram, capacidad: c, status: 'manual' });
+   659→    applyRamValues(ram.tipo, ram.frecuencia, c);
+   660→  };
+   661→
+   662→  const handleStorageTipo = (t: string) => {
+   663→    const keep =
+   664→      storage.capacidad &&
+   665→      storageCapacityOptions(raw.storage, t).some((c) => normText(c) === normText(storage.capacidad));
+   666→    if (keep) {
+   667→      setStorage({ tipo: t, capacidad: storage.capacidad, status: 'manual' });
+   668→      applyStorageValues(storage.capacidad, t);
+   669→    } else {
+   670→      setStorage({ tipo: t, capacidad: '', status: 'idle' });
+   671→      onApply('almacenamiento', seed.almacenamiento || '', null);
+   672→    }
+   673→  };
+   674→
+   675→  const handleStorageCap = (c: string) => {
+   676→    setStorage({ ...storage, capacidad: c, status: 'manual' });
+   677→    applyStorageValues(c, storage.tipo);
+   678→  };
+   679→
+   680→  const handleGpuTipo = (t: string) => {
+   681→    setGpu({ tipo: t, query: '', selected: null, status: 'idle' });
+   682→    onApply('graficos', seed.graficos || '', null);
+   683→  };
+   684→
+   685→  const pickGpu = (cand: SpecCandidate) => {
+   686→    setGpu((prev) => ({ ...prev, selected: cand, query: cand.primary, status: 'manual' }));
+   687→    onApply('graficos', cand.composed, applyRefFor(cand));
+   688→  };
+   689→
+   690→  const clearField = (fieldId: MatchableFieldId) => {
+   691→    if (fieldId === 'procesador') {
+   692→      setCpu(initCpu());
+   693→      onApply('procesador', seed.procesador || '', null);
+   694→      return;
+   695→    }
+   696→    if (fieldId === 'memoria') {
+   697→      setRam(initRam());
+   698→      onApply('memoria', seed.memoria || '', null);
+   699→      return;
+   700→    }
+   701→    if (fieldId === 'almacenamiento') {
+   702→      setStorage(initStorage());
+   703→      onApply('almacenamiento', seed.almacenamiento || '', null);
+   704→      return;
+   705→    }
+   706→    if (fieldId === 'graficos') {
+   707→      setGpu(initGpu());
+   708→      onApply('graficos', seed.graficos || '', null);
+   709→      return;
+   710→    }
+   711→    // pantalla
+   712→    setScreenStatus('idle');
+   713→    setScreenVals({});
+   714→    setScreenComps(initScreenComps());
+   715→    onApply('pantalla', seed.pantalla || '', null);
+   716→  };
+   717→
+   718→  const pickScreenComp = (compId: ScreenComponentId, cand: SpecCandidate) => {
+   719→    setScreenComps((prev) => ({
+   720→      ...prev,
+   721→      [compId]: { ...prev[compId], selected: cand },
+   722→    }));
+   723→    const nextVals: ScreenComponents = { ...screenVals, [compId]: cand.composed };
+   724→    setScreenVals(nextVals);
+   725→    setScreenStatus('manual');
+   726→    const parts: NonNullable<SpecFieldRef['parts']> = SCREEN_COMPONENTS.filter(
+   727→      (c) => nextVals[c.id]
+   728→    ).map((c) => ({
+   729→      label: c.id,
+   730→      specId: c.id === compId ? cand.specId : screenComps[c.id].selected?.specId || '',
+   731→      value: nextVals[c.id] as string,
+   732→    }));
+   733→    applyScreen(nextVals, parts);
+   734→  };
+   735→
+   736→  // ─── Render helpers ────────────────────────────────────────────────────────
+   737→
+   738→  const statusBadge = (status: CatStatus, loading: boolean) => {
+   739→    if (loading) {
+   740→      return (
+   741→        <Badge variant="outline" className="text-xs gap-1 text-muted-foreground">
+   742→          <Loader2 className="h-3 w-3 animate-spin" /> Cargando…
+   743→        </Badge>
+   744→      );
+   745→    }
+   746→    switch (status) {
+   747→      case 'matched':
+   748→        return (
+   749→          <Badge className="bg-green-100 text-green-800 hover:bg-green-100 text-xs gap-1 border-transparent">
+   750→            <Check className="h-3 w-3" /> Auto
+   751→          </Badge>
+   752→        );
+   753→      case 'manual':
+   754→        return (
+   755→          <Badge className="bg-teal-100 text-teal-800 hover:bg-teal-100 text-xs gap-1 border-transparent">
+   756→            <Check className="h-3 w-3" /> Estandarizado
+   757→          </Badge>
+   758→        );
+   759→      case 'review':
+   760→        return (
+   761→          <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100 text-xs gap-1 border-transparent">
+   762→            <TriangleAlert className="h-3 w-3" /> Parcial — revisar
+   763→          </Badge>
+   764→        );
+   765→      case 'none':
+   766→        return (
+   767→          <Badge variant="outline" className="text-xs gap-1 text-amber-700 border-amber-300 bg-amber-50">
+   768→            <TriangleAlert className="h-3 w-3" /> No encontrado
+   769→          </Badge>
+   770→        );
+   771→      default:
+   772→        return null;
+   773→    }
+   774→  };
+   775→
+   776→  const infoCard = (chips: SpecInfoChip[], composed: string, imagen?: string, imagenAlt?: string) => (
+   777→    <div className="rounded-md border bg-muted/30 p-2.5 space-y-1.5">
+   778→      <div className="flex items-center justify-between gap-2">
+   779→        <div className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+   780→          <CheckCircle2 className="h-3.5 w-3.5" /> Datos estandarizados
+   781→        </div>
+   782→        {imagen && (
+   783→          <img
+   784→            src={`/api/specs/image?path=${encodeURIComponent(imagen)}`}
+   785→            alt={`Imagen de ${imagenAlt || 'el componente'}`}
+   786→            className="h-14 w-14 object-contain rounded-md border bg-white shrink-0"
+   787→            onError={(e) => {
+   788→              (e.target as HTMLImageElement).style.display = 'none';
+   789→            }}
+   790→          />
+   791→        )}
+   792→      </div>
+   793→      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
+   794→        {chips.map((ic) => (
+   795→          <div key={ic.label} className="flex items-baseline justify-between gap-2 text-xs min-w-0">
+   796→            <span className="text-muted-foreground shrink-0">{ic.label}:</span>
+   797→            <span className="font-medium truncate" title={ic.value}>
+   798→              {ic.value}
+   799→            </span>
+   800→          </div>
+   801→        ))}
+   802→      </div>
+   803→      <div className="pt-1 border-t text-xs">
+   804→        <span className="text-muted-foreground">Se guardará: </span>
+   805→        <span className="font-semibold text-foreground">{composed}</span>
+   806→      </div>
+   807→    </div>
+   808→  );
+   809→
+   810→  const clearBtn = (fieldId: MatchableFieldId, visible: boolean) =>
+   811→    visible ? (
+   812→      <Tooltip>
+   813→        <TooltipTrigger asChild>
+   814→          <Button
+   815→            variant="ghost"
+   816→            size="icon"
+   817→            className="h-8 w-8 shrink-0"
+   818→            aria-label="Quitar estandarización"
+   819→            onClick={() => clearField(fieldId)}
+   820→          >
+   821→            <X className="h-3.5 w-3.5" />
+   822→          </Button>
+   823→        </TooltipTrigger>
+   824→        <TooltipContent className="max-w-[240px] text-xs">
+   825→          Quitar la estandarización y volver al valor extraído de la ficha
+   826→        </TooltipContent>
+   827→      </Tooltip>
+   828→    ) : null;
+   829→
+   830→  /** Cascading dropdown — options computed locally from the synced rows. */
+   831→  const cascadeSelect = (
+   832→    label: string,
+   833→    value: string,
+   834→    placeholder: string,
+   835→    options: { value: string; label: string }[],
+   836→    onPick: (v: string) => void,
+   837→    disabled?: boolean,
+   838→    highlight?: boolean
+   839→  ) => (
+   840→    <div className="space-y-1 min-w-0">
+   841→      <span className="text-xs text-muted-foreground">{label}</span>
+   842→      <Select value={value} onValueChange={onPick} disabled={disabled}>
+   843→        <SelectTrigger
+   844→          className={cn(
+   845→            'h-10 text-sm w-full justify-between',
+   846→            value && 'border-green-400 bg-green-50/50 dark:bg-green-950/20',
+   847→            !value && highlight && 'border-amber-400'
+   848→          )}
+   849→        >
+   850→          <SelectValue placeholder={placeholder} />
+   851→        </SelectTrigger>
+   852→        <SelectContent className="max-h-56 custom-scrollbar">
+   853→          {options.length === 0 && (
+   854→            <div className="px-3 py-2 text-xs text-muted-foreground">Sin opciones</div>
+   855→          )}
+   856→          {options.map((o) => (
+   857→            <SelectItem key={o.value} value={o.value} className="text-sm">
+   858→              {o.label}
+   859→            </SelectItem>
+   860→          ))}
+   861→        </SelectContent>
+   862→      </Select>
+   863→    </div>
+   864→  );
+   865→
+   866→  const cpuCombobox = () => (
+   867→    <Popover
+   868→      modal
+   869→      onOpenChange={(open) => {
+   870→        // Opening with no query and no results → load ALL available options
+   871→        if (open && !cpu.query && !cpu.results.length && !cpu.loading) {
+   872→          setCpu((prev) => ({ ...prev, loading: true }));
+   873→          runSearch('procesador', '').then((results) =>
+   874→            setCpu((prev) => ({ ...prev, results, loading: false }))
+   875→          );
+   876→        }
+   877→      }}
+   878→    >
+   879→      <PopoverTrigger asChild>
+   880→        <Button
+   881→          variant="outline"
+   882→          role="combobox"
+   883→          aria-label="Buscar procesador"
+   884→          className={cn(
+   885→            'w-full justify-between h-10 font-normal text-sm',
+   886→            cpu.selected && 'border-green-400 bg-green-50/50 dark:bg-green-950/20',
+   887→            !cpu.selected && missing('procesador') && 'border-amber-400'
+   888→          )}
+   889→        >
+   890→          <span className="flex items-center gap-1.5 truncate">
+   891→            <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   892→            <span className={cn('truncate', !cpu.selected && 'text-muted-foreground')}>
+   893→              {cpu.selected ? cpu.selected.primary : cpu.query ? cpu.query : CPU_META.placeholder}
+   894→            </span>
+   895→          </span>
+   896→          <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   897→        </Button>
+   898→      </PopoverTrigger>
+   899→      <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-64 p-0" align="start">
+   900→        <Command shouldFilter={false}>
+   901→          <CommandInput
+   902→            placeholder={CPU_META.placeholder}
+   903→            value={cpu.query}
+   904→            onValueChange={(v) => {
+   905→              setCpu((prev) => ({ ...prev, query: v, loading: true }));
+   906→              debouncedSearch('cat-procesador', async () => {
+   907→                const results = await runSearch('procesador', v);
+   908→                setCpu((prev) => ({ ...prev, results, loading: false }));
+   909→              });
+   910→            }}
+   911→          />
+   912→          <CommandList className="max-h-60 custom-scrollbar">
+   913→            <CommandEmpty>
+   914→              {cpu.loading ? (
+   915→                <span className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground">
+   916→                  <Loader2 className="h-3 w-3 animate-spin" /> Buscando…
+   917→                </span>
+   918→              ) : (
+   919→                <span className="py-3 text-xs text-muted-foreground">Sin resultados</span>
+   920→              )}
+   921→            </CommandEmpty>
+   922→            <CommandGroup>
+   923→              {cpu.results.map((c) => (
+   924→                <CommandItem key={c.specId} value={c.specId} onSelect={() => pickCpu(c)}>
+   925→                  <Check
+   926→                    className={cn(
+   927→                      'mr-1 h-3.5 w-3.5 shrink-0',
+   928→                      cpu.selected?.specId === c.specId ? 'opacity-100' : 'opacity-0'
+   929→                    )}
+   930→                  />
+   931→                  <div className="flex flex-col min-w-0">
+   932→                    <span className="text-sm font-medium truncate">{c.primary}</span>
+   933→                    <span className="text-xs text-muted-foreground truncate">{c.composed}</span>
+   934→                  </div>
+   935→                </CommandItem>
+   936→              ))}
+   937→            </CommandGroup>
+   938→          </CommandList>
+   939→        </Command>
+   940→      </PopoverContent>
+   941→    </Popover>
+   942→  );
+   943→
+   944→  const gpuCombobox = () => (
+   945→    <div className="space-y-1 min-w-0">
+   946→      <span className="text-xs text-muted-foreground">Modelo</span>
+   947→      <Popover modal>
+   948→        <PopoverTrigger asChild>
+   949→          <Button
+   950→            variant="outline"
+   951→            role="combobox"
+   952→            aria-label="Buscar gráfico"
+   953→            disabled={!gpu.tipo}
+   954→            className={cn(
+   955→              'w-full justify-between h-10 font-normal text-sm',
+   956→              gpu.selected && 'border-green-400 bg-green-50/50 dark:bg-green-950/20',
+   957→              !gpu.selected && missing('graficos') && 'border-amber-400'
+   958→            )}
+   959→          >
+   960→            <span className="flex items-center gap-1.5 truncate">
+   961→              <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   962→              <span className={cn('truncate', !gpu.selected && 'text-muted-foreground')}>
+   963→                {gpu.selected
+   964→                  ? gpu.selected.primary
+   965→                  : gpu.query
+   966→                    ? gpu.query
+   967→                    : gpu.tipo
+   968→                      ? 'Busca el modelo…'
+   969→                      : 'Elige el tipo primero'}
+   970→              </span>
+   971→            </span>
+   972→            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+   973→          </Button>
+   974→        </PopoverTrigger>
+   975→        <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-64 p-0" align="start">
+   976→          <Command shouldFilter={false}>
+   977→            <CommandInput
+   978→              placeholder="Ej: RTX 3050, Iris Xe…"
+   979→              value={gpu.query}
+   980→              onValueChange={(v) => setGpu((prev) => ({ ...prev, query: v }))}
+   981→            />
+   982→            <CommandList className="max-h-60 custom-scrollbar">
+   983→              <CommandEmpty>
+   984→                <span className="py-3 text-xs text-muted-foreground">Sin resultados</span>
+   985→              </CommandEmpty>
+   986→              <CommandGroup>
+   987→                {gpuList.map((c) => (
+   988→                  <CommandItem key={c.specId} value={c.specId} onSelect={() => pickGpu(c)}>
+   989→                    <Check
+   990→                      className={cn(
+   991→                        'mr-1 h-3.5 w-3.5 shrink-0',
+   992→                        gpu.selected?.specId === c.specId ? 'opacity-100' : 'opacity-0'
+   993→                      )}
+   994→                    />
+   995→                    <div className="flex flex-col min-w-0">
+   996→                      <span className="text-sm font-medium truncate">{c.primary}</span>
+   997→                      <span className="text-xs text-muted-foreground truncate">{c.composed}</span>
+   998→                    </div>
+   999→                  </CommandItem>
+  1000→                ))}
+  1001→              </CommandGroup>
+  1002→            </CommandList>
+  1003→          </Command>
+  1004→        </PopoverContent>
+  1005→      </Popover>
+  1006→    </div>
+  1007→  );
+  1008→
+  1009→  const screenCompCombobox = (compId: ScreenComponentId, label: string, placeholder: string) => {
+  1010→    const st = screenComps[compId];
+  1011→    const patchComp = (patch: Partial<ScreenCompState>) =>
+  1012→      setScreenComps((prev) => ({ ...prev, [compId]: { ...prev[compId], ...patch } }));
+  1013→    return (
+  1014→      <div key={compId} className="space-y-1">
+  1015→        <span className="text-xs text-muted-foreground">{label}</span>
+  1016→        <Popover
+  1017→          modal
+  1018→          onOpenChange={(open) => {
+  1019→            // Opening empty → load ALL available values of this dataset
+  1020→            if (open && !st.query && !st.results.length && !st.loading) {
+  1021→              patchComp({ loading: true });
+  1022→              runSearch('pantalla', '', compId, categoria).then((results) =>
+  1023→                patchComp({ results, loading: false })
+  1024→              );
+  1025→            }
+  1026→          }}
+  1027→        >
+  1028→          <PopoverTrigger asChild>
+  1029→            <Button
+  1030→              variant="outline"
+  1031→              role="combobox"
+  1032→              aria-label={`Buscar ${label}`}
+  1033→              className={cn(
+  1034→                'w-full justify-between h-10 font-normal text-sm px-3',
+  1035→                st.selected && 'border-green-400 bg-green-50/50 dark:bg-green-950/20',
+  1036→                !st.selected && !screenVals[compId] && missing('pantalla') && 'border-amber-400'
+  1037→              )}
+  1038→            >
+  1039→              <span className="truncate">
+  1040→                {st.selected
+  1041→                  ? st.selected.primary
+  1042→                  : screenVals[compId]
+  1043→                    ? String(screenVals[compId])
+  1044→                    : placeholder}
+  1045→              </span>
+  1046→              <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+  1047→            </Button>
+  1048→          </PopoverTrigger>
+  1049→          <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-48 p-0" align="start">
+  1050→            <Command shouldFilter={false}>
+  1051→              <CommandInput
+  1052→                placeholder={placeholder}
+  1053→                value={st.query}
+  1054→                onValueChange={(v) => {
+  1055→                  patchComp({ query: v, loading: true });
+  1056→                  debouncedSearch(`screen-${compId}`, async () => {
+  1057→                    const results = await runSearch('pantalla', v, compId, categoria);
+  1058→                    patchComp({ results, loading: false });
+  1059→                  });
+  1060→                }}
+  1061→              />
+  1062→              <CommandList className="max-h-52 custom-scrollbar">
+  1063→                <CommandEmpty>{st.loading ? 'Buscando…' : 'Sin resultados'}</CommandEmpty>
+  1064→                <CommandGroup>
+  1065→                  {st.results.map((c) => (
+  1066→                    <CommandItem key={c.specId} value={c.specId} onSelect={() => pickScreenComp(compId, c)}>
+  1067→                      <Check
+  1068→                        className={cn(
+  1069→                          'mr-1 h-3.5 w-3.5 shrink-0',
+  1070→                          st.selected?.specId === c.specId ? 'opacity-100' : 'opacity-0'
+  1071→                        )}
+  1072→                      />
+  1073→                      <span className="text-xs truncate">{c.primary}</span>
+  1074→                    </CommandItem>
+  1075→                  ))}
+  1076→                </CommandGroup>
+  1077→              </CommandList>
+  1078→            </Command>
+  1079→          </PopoverContent>
+  1080→        </Popover>
+  1081→      </div>
+  1082→    );
+  1083→  };
+  1084→
+  1085→  const sectionHeader = (
+  1086→    fieldId: MatchableFieldId,
+  1087→    label: string,
+  1088→    hint: string,
+  1089→    badge: React.ReactNode,
+  1090→    clearVisible: boolean
+  1091→  ) => (
+  1092→    <div className="flex items-center gap-2 flex-wrap">
+  1093→      <span
+  1094→        className="w-2.5 h-2.5 rounded-full shrink-0"
+  1095→        style={{ backgroundColor: fieldColor(fieldId) }}
+  1096→      />
+  1097→      <span className={cn('text-sm font-semibold', missing(fieldId) && 'text-amber-600')}>{label}</span>
+  1098→      <span className="text-red-500" aria-hidden="true">*</span>
+  1099→      <HintTooltip text={hint} label={`Ayuda de ${label}`} />
+  1100→      {badge}
+  1101→      <span className="ml-auto">{clearBtn(fieldId, clearVisible)}</span>
+  1102→    </div>
+  1103→  );
+  1104→
+  1105→  const reviewNote = (text: React.ReactNode) => (
+  1106→    <p className="text-xs leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+  1107→      {text}
+  1108→    </p>
+  1109→  );
+  1110→
+  1111→  const noneNote = (text: React.ReactNode) => (
+  1112→    <div className="text-xs leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 flex gap-1.5">
+  1113→      <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+  1114→      <span>{text}</span>
+  1115→    </div>
+  1116→  );
+  1117→
+  1118→  // ─── Composed values (only complete cascades produce a value) ──────────────
+  1119→  const ramComposed =
+  1120→    ram.tipo && ram.frecuencia && ram.capacidad
+  1121→      ? `${ram.capacidad} ${ram.tipo} ${ram.frecuencia}`
+  1122→      : '';
+  1123→  const storageComposed = storage.tipo && storage.capacidad ? `${storage.capacidad} ${storage.tipo}` : '';
+  1124→
+  1125→  return (
+  1126→    <div className="rounded-lg border">
+  1127→      <div className="flex items-center justify-between px-4 py-2.5 border-b bg-muted/40">
+  1128→        <span className="text-sm font-semibold flex items-center gap-1.5">
+  1129→          <Boxes className="h-4 w-4 text-hp-blue" />
+  1130→          Componentes del equipo
+  1131→          <HintTooltip
+  1132→            text="Cada componente se estandariza automáticamente con el catálogo de specs: verde = coincidencia exacta, amarillo = parcial (revisar), gris = no encontrado y se conserva el valor extraído."
+  1133→            label="Ayuda de Componentes"
+  1134→          />
+  1135→        </span>
+  1136→        <span className="text-xs text-muted-foreground hidden sm:block">
+  1137→          Estandarizados en automático al extraer
+  1138→        </span>
+  1139→      </div>
+  1140→      <div className="p-4 space-y-5">
+  1141→        {/* Legend — how each state is signaled */}
+  1142→        <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground border-b pb-2.5">
+  1143→          <span className="flex items-center gap-1.5">
+  1144→            <span className="w-2 h-2 rounded-full bg-green-500 shrink-0" /> Coincidencia exacta (auto)
+  1145→          </span>
+  1146→          <span className="flex items-center gap-1.5">
+  1147→            <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" /> Parcial — revisa las selecciones
+  1148→          </span>
+  1149→          <span className="flex items-center gap-1.5">
+  1150→            <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" /> No encontrado — se conserva el valor
+  1151→            extraído
+  1152→          </span>
+  1153→        </div>
+  1154→
+  1155→        {/* Procesador — search by serie */}
+  1156→        <div className="space-y-2">
+  1157→          {sectionHeader(
+  1158→            'procesador',
+  1159→            CPU_META.label,
+  1160→            CPU_META.hint,
+  1161→            statusBadge(cpu.status, cpu.loading),
+  1162→            !!cpu.selected
+  1163→          )}
+  1164→          {cpuCombobox()}
+  1165→          {cpu.status === 'review' &&
+  1166→            reviewNote(
+  1167→              <>
+  1168→                Coincidencia <strong>parcial</strong> — se preseleccionó la más parecida. Ábrela para elegir otra o
+  1169→                quítala si ninguna corresponde.
+  1170→              </>
+  1171→            )}
+  1172→          {cpu.status === 'none' &&
+  1173→            noneNote(
+  1174→              <>
+  1175→                <strong>No se encontró.</strong> Limpia el buscador para ver todas las opciones disponibles y elegir
+  1176→                una, o conserva el dato extraído tal cual{cpu.query ? `: "${cpu.query}"` : ''}.
+  1177→              </>
+  1178→            )}
+  1179→          {cpu.selected &&
+  1180→            infoCard(cpu.selected.info, cpu.selected.composed, cpu.selected.imagen, cpu.selected.primary)}
+  1181→        </div>
+  1182→
+  1183→        {/* Memoria RAM — Tipo → Frecuencia → Capacidad */}
+  1184→        <div className="space-y-2">
+  1185→          {sectionHeader(
+  1186→            'memoria',
+  1187→            'Memoria RAM',
+  1188→            'Primero elige el tipo de memoria (DDR4, LPDDR5…), después la frecuencia y por último la capacidad. Las opciones se filtran entre sí según el catálogo.',
+  1189→            statusBadge(ram.status, rawLoading),
+  1190→            !!(ram.tipo || ram.frecuencia || ram.capacidad)
+  1191→          )}
+  1192→          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+  1193→            {cascadeSelect(
+  1194→              'Tipo de RAM',
+  1195→              ram.tipo,
+  1196→              rawLoading ? 'Cargando…' : ramTipos.length ? 'Ej: DDR4' : 'Sincroniza specs',
+  1197→              ramTipos.map((t) => ({ value: t, label: friendlyRamType(t) })),
+  1198→              handleRamTipo,
+  1199→              rawLoading || ramTipos.length === 0,
+  1200→              missing('memoria')
+  1201→            )}
+  1202→            {cascadeSelect(
+  1203→              'Frecuencia',
+  1204→              ram.frecuencia,
+  1205→              ram.tipo ? 'Ej: 3200 MHz' : 'Elige el tipo primero',
+  1206→              ramFreqs.map((f) => ({ value: f.frecuencia, label: `${f.frecuencia} MHz` })),
+  1207→              handleRamFreq,
+  1208→              !ram.tipo,
+  1209→              missing('memoria')
+  1210→            )}
+  1211→            {cascadeSelect(
+  1212→              'Capacidad',
+  1213→              ram.capacidad,
+  1214→              ram.frecuencia ? 'Ej: 16 GB' : 'Elige la frecuencia primero',
+  1215→              ramCaps.map((c) => ({ value: c, label: c })),
+  1216→              handleRamCap,
+  1217→              !ram.frecuencia,
+  1218→              missing('memoria')
+  1219→            )}
+  1220→          </div>
+  1221→          {ram.status === 'review' &&
+  1222→            reviewNote(
+  1223→              <>
+  1224→                Coincidencia <strong>parcial</strong> — la memoria extraída no está completa en el catálogo. Completa
+  1225→                los filtros que faltan; se conservó el valor extraído mientras tanto.
+  1226→              </>
+  1227→            )}
+  1228→          {ram.status === 'none' &&
+  1229→            noneNote(
+  1230→              <>
+  1231→                <strong>No se encontró.</strong> Se conserva el valor extraído
+  1232→                {seed.memoria ? `: "${seed.memoria}"` : ''}. También puedes armarla manualmente con los tres filtros.
+  1233→              </>
+  1234→            )}
+  1235→          {ramComposed &&
+  1236→            infoCard(
+  1237→              [
+  1238→                { label: 'Capacidad', value: ram.capacidad },
+  1239→                { label: 'Frecuencia', value: `${ram.frecuencia} MHz` },
+  1240→                { label: 'Tipo', value: ram.tipo },
+  1241→              ],
+  1242→              ramComposed
+  1243→            )}
+  1244→        </div>
+  1245→
+  1246→        {/* Gráficos — Dedicada/Integrada → modelo */}
+  1247→        <div className="space-y-2">
+  1248→          {sectionHeader(
+  1249→            'graficos',
+  1250→            'Gráficos',
+  1251→            'Primero elige si el gráfico es dedicado o integrado; después busca el modelo. La lista se filtra según el tipo.',
+  1252→            statusBadge(gpu.status, rawLoading),
+  1253→            !!(gpu.tipo || gpu.selected)
+  1254→          )}
+  1255→          <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-2">
+  1256→            {cascadeSelect(
+  1257→              'Tipo de gráficos',
+  1258→              gpu.tipo,
+  1259→              'Dedicada o integrada',
+  1260→              [
+  1261→                { value: 'DEDICADOS', label: 'Dedicada' },
+  1262→                { value: 'INTEGRADOS', label: 'Integrada' },
+  1263→              ],
+  1264→              handleGpuTipo,
+  1265→              rawLoading,
+  1266→              missing('graficos')
+  1267→            )}
+  1268→            {gpuCombobox()}
+  1269→          </div>
+  1270→          {gpu.status === 'review' &&
+  1271→            reviewNote(
+  1272→              <>
+  1273→                Coincidencia <strong>parcial</strong> — se preseleccionó la más parecida. Ábrela para elegir otra o
+  1274→                quítala si ninguna corresponde.
+  1275→              </>
+  1276→            )}
+  1277→          {gpu.status === 'none' &&
+  1278→            noneNote(
+  1279→              <>
+  1280→                <strong>No se encontró.</strong> Se conserva el valor extraído
+  1281→                {seed.graficos ? `: "${seed.graficos}"` : ''}. También puedes elegir el tipo y buscar el modelo.
+  1282→              </>
+  1283→            )}
+  1284→          {gpu.selected && infoCard(gpu.selected.info, gpu.selected.composed, gpu.selected.imagen, gpu.selected.primary)}
+  1285→        </div>
+  1286→
+  1287→        {/* Almacenamiento — Tipo → Capacidad */}
+  1288→        <div className="space-y-2">
+  1289→          {sectionHeader(
+  1290→            'almacenamiento',
+  1291→            'Almacenamiento',
+  1292→            'Primero elige el tipo de almacenamiento (SSD, HDD, eMMC…) y después la capacidad disponible para ese tipo.',
+  1293→            statusBadge(storage.status, rawLoading),
+  1294→            !!(storage.tipo || storage.capacidad)
+  1295→          )}
+  1296→          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+  1297→            {cascadeSelect(
+  1298→              'Tipo de almacenamiento',
+  1299→              storage.tipo,
+  1300→              rawLoading ? 'Cargando…' : storageTipos.length ? 'Ej: SSD' : 'Sincroniza specs',
+  1301→              storageTipos.map((t) => ({ value: t, label: t })),
+  1302→              handleStorageTipo,
+  1303→              rawLoading || storageTipos.length === 0,
+  1304→              missing('almacenamiento')
+  1305→            )}
+  1306→            {cascadeSelect(
+  1307→              'Capacidad',
+  1308→              storage.capacidad,
+  1309→              storage.tipo ? 'Ej: 512 GB' : 'Elige el tipo primero',
+  1310→              storageCaps.map((c) => ({ value: c, label: c })),
+  1311→              handleStorageCap,
+  1312→              !storage.tipo,
+  1313→              missing('almacenamiento')
+  1314→            )}
+  1315→          </div>
+  1316→          {storage.status === 'review' &&
+  1317→            reviewNote(
+  1318→              <>
+  1319→                Coincidencia <strong>parcial</strong> — el almacenamiento extraído no está completo en el catálogo.
+  1320→                Completa los filtros que faltan; se conservó el valor extraído mientras tanto.
+  1321→              </>
+  1322→            )}
+  1323→          {storage.status === 'none' &&
+  1324→            noneNote(
+  1325→              <>
+  1326→                <strong>No se encontró.</strong> Se conserva el valor extraído
+  1327→                {seed.almacenamiento ? `: "${seed.almacenamiento}"` : ''}. También puedes elegir el tipo y la
+  1328→                capacidad manualmente.
+  1329→              </>
+  1330→            )}
+  1331→          {storageComposed &&
+  1332→            infoCard(
+  1333→              [
+  1334→                { label: 'Capacidad', value: storage.capacidad },
+  1335→                { label: 'Tipo', value: storage.tipo },
+  1336→              ],
+  1337→              storageComposed
+  1338→            )}
+  1339→        </div>
+  1340→
+  1341→        {/* Pantalla — 5 component datasets (pulgadas filtradas por plataforma) */}
+  1342→        <div className="space-y-2">
+  1343→          <div className="flex items-center gap-2 flex-wrap">
+  1344→            <span
+  1345→              className="w-2.5 h-2.5 rounded-full shrink-0"
+  1346→              style={{ backgroundColor: fieldColor('pantalla') }}
+  1347→            />
+  1348→            <span className={cn('text-sm font-semibold', missing('pantalla') && 'text-amber-600')}>
+  1349→              Pantalla — componentes
+  1350→            </span>
+  1351→            <span className="text-red-500" aria-hidden="true">*</span>
+  1352→            <HintTooltip
+  1353→              text="Arma la pantalla pieza por pieza: pulgadas, resolución, refresco, brillo y tipo de panel. Las pulgadas se filtran según la Categoría elegida en el paso 1."
+  1354→              label="Ayuda de Pantalla"
+  1355→            />
+  1356→            {statusBadge(screenStatus, screenStatus === 'loading')}
+  1357→            <span className="ml-auto">{clearBtn('pantalla', Object.keys(screenVals).length > 0)}</span>
+  1358→          </div>
+  1359→          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+  1360→            {screenCompCombobox('tamano', 'Pulgadas', '15.6…')}
+  1361→            {screenCompCombobox('resolucion', 'Resolución', '1920×1080…')}
+  1362→            {screenCompCombobox('refresco', 'Refresco', '60Hz…')}
+  1363→            {screenCompCombobox('nits', 'Brillo', '250 nits…')}
+  1364→            {screenCompCombobox('tipo', 'Tipo panel', 'IPS…')}
+  1365→          </div>
+  1366→          {!categoria && (
+  1367→            <p className="text-xs text-muted-foreground">
+  1368→              Tip: elige la <strong>Categoría</strong> en el paso 1 para que las pulgadas se filtren por tipo de
+  1369→              equipo (laptop, desktop, consola…).
+  1370→            </p>
+  1371→          )}
+  1372→          {screenStatus === 'review' &&
+  1373→            reviewNote(
+  1374→              <>
+  1375→                Algunos componentes coinciden solo <strong>parcialmente</strong> — revisa las selecciones
+  1376→                preseleccionadas.
+  1377→              </>
+  1378→            )}
+  1379→          {screenStatus === 'none' &&
+  1380→            noneNote(
+  1381→              <>
+  1382→                <strong>No se encontró.</strong> Limpia el buscador de cualquier componente para ver todas las
+  1383→                opciones disponibles y elegir una (ej. el refresco de pantalla).
+  1384→              </>
+  1385→            )}
+  1386→          {Object.values(screenVals).some(Boolean) && (
+  1387→            <div className="pt-1 border-t text-xs">
+  1388→              <span className="text-muted-foreground">Se guardará: </span>
+  1389→              <span className="font-semibold text-foreground">{composePantalla(screenVals)}</span>
+  1390→            </div>
+  1391→          )}
+  1392→        </div>
+  1393→      </div>
+  1394→    </div>
+  1395→  );
+  1396→}
+  1397→

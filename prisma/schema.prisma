@@ -1,0 +1,77 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// Datasheet PDFs uploaded to the app (stored in /datasheets folder)
+model Datasheet {
+  id           String    @id @default(cuid())
+  filename     String    @unique // stored filename in /datasheets folder
+  originalName String
+  size         Int
+  product      Product?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+}
+
+// Product extracted from a datasheet or synced from global DB
+model Product {
+  id          String    @id @default(cuid())
+  rowId       String?   // Row ID is filled by an external system, not by this app
+  sku         String?   // e.g. 14-hy0030la
+  name        String?
+  data        String    @default("{}") // JSON with all extracted fields
+  published   Boolean   @default(false)
+  publishedAt DateTime?
+  lastSyncAt  DateTime?
+  source      String    @default("local") // "local" | "global"
+  datasheet   Datasheet? @relation(fields: [datasheetId], references: [id])
+  datasheetId String?   @unique
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}
+
+// Specs synced from the global DB (processors, RAM, storage, screens, etc.)
+// Each row is stored as flexible JSON so new fields appear automatically
+// without schema changes. On every sync the local table is fully replaced.
+model Spec {
+  id         String   @id @default(cuid())
+  category   String   // cleaned sheet name, e.g. "CPUs", "Ram", "Screens"
+  datasetKey String   @default("") // source range, e.g. "'Data-CPUs'!A1:F187"
+  refKey     String?  // identifier within the category (model, code, name...)
+  position   Int      @default(0)
+  data       String   @default("{}") // JSON with ALL row fields (flexible schema)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([category])
+  @@index([category, datasetKey])
+}
+
+// Metadata of each dataset (sheet range) received from the global DB.
+// "headers" keeps the authoritative column order; extra fields found in
+// rows are discovered dynamically by the API/UI.
+model SpecDataset {
+  id          String   @id @default(cuid())
+  key         String   @unique // full range, e.g. "'Screens-Data'!C1:C47"
+  category    String
+  sheet       String
+  label       String
+  headers     String   @default("[]") // JSON string[] with column names
+  recordCount Int      @default(0)
+  position    Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  @@index([category])
+}
+
+// Key-value app configuration (webhook URL, LLM provider, etc.)
+model AppConfig {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
